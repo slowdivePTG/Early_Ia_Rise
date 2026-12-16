@@ -1,9 +1,11 @@
 """Helper functions for hierarchical Bayesian models of supernova light curves."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import numpyro
 import numpyro.distributions as dist
+from jax.scipy.special import log_ndtr, ndtr, ndtri
 
 from ..constants import EPS
 
@@ -220,7 +222,7 @@ def sample_t_rise(prior_config):
     return t_rise
 
 
-def sample_t_fl(n_obj: int, t_rise: jnp.ndarray, t0_err: jnp.ndarray):
+def sample_t_fl(n_obj: int, t_rise_eff: jnp.ndarray, t0_err: jnp.ndarray = None):
     """
     Sample t_fl parameters.
 
@@ -228,24 +230,138 @@ def sample_t_fl(n_obj: int, t_rise: jnp.ndarray, t0_err: jnp.ndarray):
     ----------
     n_obj : int
         Number of objects
-    t_rise : array, shape ()
-        t_rise values
-    t0_err : array, shape ()
-        Uncertainties on t0
+    t_rise_eff : array, shape (n_obj,)
+        Effective rise times after marginalizing the peak-epoch uncertainty.
+    t0_err : array, shape (n_obj,), optional
+        Peak-epoch uncertainties. Accepted for backward compatibility; the
+        marginalization is already encoded in ``t_rise_eff``.
 
     Returns
     -------
-    t_fl :  array, shape ()
+    t_fl : array, shape (n_obj,)
     """
     with numpyro.plate("obj", n_obj):
-        # if t0_err is None:
-        #     t0_offset = 0.0
-        # else:
-        #     t0_offset = numpyro.sample("t0_offset", dist.Normal(0, t0_err))
-        # t_fl = numpyro.deterministic("t_fl", -t_rise + t0_offset)
-        t_fl = numpyro.deterministic("t_fl", -t_rise)
+        t_fl = numpyro.deterministic("t_fl", -t_rise_eff)
 
     return t_fl
+
+
+def _as_per_object_t0_err(t0_err, n_obj):
+    """Return peak-epoch uncertainties as an ``(n_obj,)`` array."""
+    if t0_err is None:
+        return jnp.zeros(n_obj)
+    t0_err = jnp.asarray(t0_err, dtype=float)
+    if t0_err.ndim == 0:
+        return jnp.full((n_obj,), t0_err)
+    if t0_err.shape != (n_obj,):
+        raise ValueError(
+            f"t0_err must have shape ({n_obj},) for the hierarchical "
+            f"population prior, got {t0_err.shape}"
+        )
+    return t0_err
+
+
+_ALPHA_FLOOR_STORAGE_SAFE = float(
+    np.nextafter(np.float32(1.0 + EPS), np.float32(np.inf))
+)
+
+
+def _as_float(x):
+    """Use float64 when JAX x64 is enabled, otherwise avoid a warning."""
+    dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    return jnp.asarray(x, dtype=dtype)
+
+
+def _log_ndtr_stable(z):
+    """Log standard-normal CDF, stable in both tails in float64."""
+    z = _as_float(z)
+    # For positive z, log(Phi(z)) = log1p(-Phi(-z)); avoid the cancellation
+    # in direct log(Phi(z)) when Phi(z) rounds to one.
+    positive = jnp.log1p(-jnp.where(z > 0, ndtr(-z), 0.0))
+    return jnp.where(z > 0, positive, log_ndtr(z))
+
+
+def _ndtri_from_log_survival(log_r):
+    """Return x such that log Phi(-x) = log_r, stably for small tail masses."""
+    log_r = _as_float(log_r)
+    cutoff = -700.0
+    x_direct = -ndtri(jnp.exp(jnp.maximum(log_r, cutoff)))
+    # Asymptotic fallback when exp(log_r) underflows in float64.
+    lr = jnp.minimum(log_r, cutoff)
+    x0 = jnp.sqrt(jnp.maximum(-2.0 * lr - jnp.log(2.0 * jnp.pi), 1.0))
+
+    def _newton_step(x):
+        log_surv = _log_ndtr_stable(-x)
+        log_phi = (
+            -0.5 * x * x - 0.5 * jnp.log(2.0 * jnp.pi)
+        )
+        hazard = jnp.exp(log_phi - log_surv)
+        return x + (log_surv - lr) / hazard
+
+    x = x0
+    for _ in range(5):
+        x = _newton_step(x)
+    return jnp.where(log_r < cutoff, x, x_direct)
+
+
+def truncated_normal_icdf_from_unit_normal(u, loc, scale, low):
+    """Map a unit-normal score to a lower-truncated-normal draw.
+
+    Parameters
+    ----------
+    u : array_like
+        Standard-normal score (the copula coordinate).
+    loc, scale : array_like
+        Location and scale of the parent normal distribution.
+    low : array_like
+        Lower truncation bound.
+
+    Notes
+    -----
+    The lower-tail CDF branch is used for ``u <= 0`` when the truncation
+    bound is at or below the parent mean (the physical regime for
+    ``alpha_0``); the survival-complement branch is used otherwise. Both
+    branches are evaluated with log-space standard-normal CDFs.
+    """
+    u = _as_float(u)
+    loc = _as_float(loc)
+    scale = _as_float(scale)
+    low = _as_float(low)
+    a = (low - loc) / scale
+
+    log_q = jnp.logaddexp(
+        _log_ndtr_stable(a),
+        _log_ndtr_stable(u) + _log_ndtr_stable(-a),
+    )
+    z_cdf = ndtri(jnp.exp(log_q))
+
+    log_r = _log_ndtr_stable(-u) + _log_ndtr_stable(-a)
+    z_survival = _ndtri_from_log_survival(log_r)
+
+    use_cdf = (u <= 0) & (a <= 0)
+    z = jnp.where(use_cdf, z_cdf, z_survival)
+    return loc + scale * z
+
+
+def truncated_normal_unit_normal_from_value(value, loc, scale, low):
+    """Invert the lower-truncated-normal CDF to a unit-normal score."""
+    value = _as_float(value)
+    loc = _as_float(loc)
+    scale = _as_float(scale)
+    low = _as_float(low)
+    a = (low - loc) / scale
+    v = (value - loc) / scale
+
+    log_r = _log_ndtr_stable(-v) - _log_ndtr_stable(-a)
+    log_r = jnp.minimum(log_r, 0.0)
+    log_q = jnp.where(
+        log_r > -jnp.log(2.0),
+        jnp.log(-jnp.expm1(log_r)),
+        jnp.log1p(-jnp.exp(log_r)),
+    )
+    u_survival = _ndtri_from_log_survival(log_r)
+    u_cdf = ndtri(jnp.exp(log_q))
+    return jnp.where(log_r < -jnp.log(2.0), u_survival, u_cdf)
 
 
 def _sample_mvn_hierarchical_params(
@@ -258,82 +374,124 @@ def _sample_mvn_hierarchical_params(
     mean_log_amp_prime,
     sigma_log_amp_prime,
     sample_correlations=True,
+    t0_err=None,
 ):
     """
-    Sample MVN hyperpriors and per-object parameters.
+    Sample hierarchical MVN parameters with the canonical t_rise-last ordering.
+
+    The Gaussian copula vector is ordered as
+    ``[alpha_0..., (alpha_1...), log_Aprime..., t_rise]``.  Standard-normal
+    latent scores are sampled as ``theta_raw`` and transformed to physical
+    parameters.  ``alpha_1`` is sampled separately by the curved-power-law
+    model and is not currently part of this hierarchical population-prior
+    block.
 
     Returns
     -------
-    t_rise : array, shape (n_obj,)
+    t_rise_eff : array, shape (n_obj,)
     amp_prime : array, shape (n_obj, n_filt)
     alpha_0 : array, shape (n_obj, n_filt)
     """
-    # Dimension is t_rise (1), ln A (n_filt), alpha_0 for each filter (n_filt)
-    n_mvn_dim = 1 + 2 * n_filt
+    t0_err = _as_per_object_t0_err(t0_err, n_obj)
 
-    # Mean and scale vectors for MVN
-    # t_rise is index 0
-    # alpha_0 for filters are indices n_filt+1..2*n_filt
-    # log A' for filters are indices 1..n_filt
-    mu = jnp.concatenate([jnp.array([mean_t_rise]), mean_alpha_0, mean_log_amp_prime])
-    sigma = jnp.concatenate(
-        [jnp.array([sigma_t_rise]), sigma_alpha_0, sigma_log_amp_prime]
+    # Canonical ordering: [alpha_0 (n_filt), log_Aprime (n_filt), t_rise].
+    n_mvn_dim = 1 + 2 * n_filt
+    mu_vec = jnp.concatenate(
+        [
+            jnp.atleast_1d(mean_alpha_0),
+            jnp.atleast_1d(mean_log_amp_prime),
+            jnp.array([mean_t_rise]),
+        ]
+    )
+    sigma_vec = jnp.concatenate(
+        [
+            jnp.atleast_1d(sigma_alpha_0),
+            jnp.atleast_1d(sigma_log_amp_prime),
+            jnp.array([sigma_t_rise]),
+        ]
     )
 
-    # Sample or fix correlation structure
     if sample_correlations:
         chol_corr = numpyro.sample(
-            "chol_corr", dist.LKJCholesky(n_mvn_dim, concentration=1.0)
+            "chol_corr", dist.LKJCholesky(n_mvn_dim, concentration=2.0)
         )
-        L_Cholesky = jnp.matmul(jnp.diag(sigma), chol_corr)
     else:
-        L_Cholesky = None
+        chol_corr = jnp.eye(n_mvn_dim)
 
-    if sample_correlations:
-        # Store covariance and correlation for diagnostics
-        with numpyro.plate("mvn_dim_0", n_mvn_dim, dim=-2):
-            with numpyro.plate("mvn_dim_1", n_mvn_dim, dim=-1):
-                _ = numpyro.deterministic("Sigma", jnp.matmul(L_Cholesky, L_Cholesky.T))
-                _ = numpyro.deterministic("Corr", jnp.matmul(chol_corr, chol_corr.T))
+    L_corr = chol_corr
+    corr = L_corr @ L_corr.T
+    L_scaled = jnp.diag(sigma_vec) @ L_corr
+    sigma = L_scaled @ L_scaled.T
 
     with numpyro.plate("obj", n_obj):
-        # Sample (t_rise, alpha_0_1, alpha_0_2, ...) from MVN
-        # Non-centered sampling
-        theta_raw = numpyro.sample(
-            "theta_raw", dist.Normal(0, 1).expand([n_mvn_dim]).to_event(1)
+        z = numpyro.sample(
+            "theta_raw",
+            dist.Normal(0, 1).expand([n_mvn_dim]).to_event(1),
         )
-        if L_Cholesky is None:
-            theta = mu + sigma * theta_raw
-        else:
-            # (n_obj, dim) @ (dim, dim).T -> (n_obj, dim)
-            theta = mu + (theta_raw @ L_Cholesky.T)
+        z_x = z[..., :-1]
+        z_r = z[..., -1]
 
-        # Extract rise times (t_rise)
-        t_rise = numpyro.deterministic("t_rise", jnp.clip(theta[..., 0], EPS, None))
+        # Rows of L_corr act on the column vector z; with row-batched
+        # z_x, this is z_x @ L_corr[:-1, :-1].T.
+        u_x = z_x @ L_corr[:-1, :-1].T
+        u_r_given_x = z_x @ L_corr[-1, :-1]
 
-    # Slicing
-    alpha_0_raw = theta[..., 1 : 1 + n_filt]
-    alpha_0_clipped = jnp.clip(alpha_0_raw, 1 + EPS, None)
+        alpha_floor = 1.0 + EPS
+        alpha_0 = truncated_normal_icdf_from_unit_normal(
+            u_x[..., :n_filt],
+            loc=jnp.atleast_1d(mean_alpha_0),
+            scale=jnp.atleast_1d(sigma_alpha_0),
+            low=alpha_floor,
+        )
+        # Ensure physical draws remain strictly above the floor after
+        # float32 storage of the posterior chain.
+        alpha_0 = jnp.maximum(
+            alpha_0, _ALPHA_FLOOR_STORAGE_SAFE
+        )
+        log_amp_prime = (
+            jnp.atleast_1d(mean_log_amp_prime)
+            + u_x[..., n_filt:]
+            * jnp.atleast_1d(sigma_log_amp_prime)
+        )
+        L_rr_eff = jnp.sqrt(
+            (sigma_t_rise * L_corr[-1, -1]) ** 2 + t0_err**2
+        )
+        t_rise_eff = jnp.clip(
+            mean_t_rise
+            + sigma_t_rise * u_r_given_x
+            + L_rr_eff * z_r,
+            EPS,
+            None,
+        )
+
+        _ = numpyro.deterministic("t_rise_eff", t_rise_eff)
+        _ = numpyro.deterministic("t_rise", t_rise_eff)
 
     with numpyro.plate("obj", n_obj, dim=-2):
         with numpyro.plate("filt", n_filt, dim=-1):
-            # Extract power-law indices (alpha_0) and clip
-            alpha_0 = numpyro.deterministic("alpha_0", alpha_0_clipped)
-
-            # Extract amplitudes (A)
+            alpha_0 = numpyro.deterministic("alpha_0", alpha_0)
             log_amp_prime = numpyro.deterministic(
-                "log_Aprime", theta[..., 1 + n_filt :]
+                "log_Aprime", log_amp_prime
             )
-            amp_prime = numpyro.deterministic("Aprime", jnp.exp(log_amp_prime))
+            amp_prime = numpyro.deterministic(
+                "Aprime", jnp.exp(log_amp_prime)
+            )
 
-    return t_rise, amp_prime, alpha_0
 
+    if sample_correlations:
+        with numpyro.plate("mvn_dim_0", n_mvn_dim, dim=-2):
+            with numpyro.plate("mvn_dim_1", n_mvn_dim, dim=-1):
+                _ = numpyro.deterministic("Sigma", sigma)
+                _ = numpyro.deterministic("Corr", corr)
+
+    return t_rise_eff, amp_prime, alpha_0
 
 def sample_hierarchical_params(
     n_obj,
     n_filt,
     correlation_structure="mvn",
     prior_config={},
+    t0_err=None,
 ):
     """
     Sample hierarchical parameters with different correlation structures.
@@ -350,10 +508,13 @@ def sample_hierarchical_params(
         "mvn" or "independent"
     prior_config : dict
         Configuration dict
+    t0_err : array, shape (n_obj,), optional
+        Peak-epoch uncertainties in the same (rest-frame) time units as
+        ``t_rise``. They are marginalized analytically in the population prior.
 
     Returns
     -------
-    t_rise : array, shape (n_obj,)
+    t_rise_eff : array, shape (n_obj,)
     amp_prime : array, shape (n_obj, n_filt)
     alpha_0 : array, shape (n_obj, n_filt)
     """
@@ -368,7 +529,7 @@ def sample_hierarchical_params(
     mean_t_rise = numpyro.sample(
         "mean_t_rise", dist.Uniform(min_mean_t_rise, max_mean_t_rise)
     )
-    sigma_t_rise = numpyro.sample("sigma_t_rise", dist.HalfCauchy(1.5))
+    sigma_t_rise = numpyro.sample("sigma_t_rise", dist.HalfNormal(5.0))
 
     # Sample alpha_0 hyperpriors only for mvn and independent
     if correlation_structure in ["mvn", "independent"]:
@@ -378,15 +539,16 @@ def sample_hierarchical_params(
         # sigma_alpha_0 = numpyro.sample("sigma_alpha_0_cm", dist.HalfCauchy(0.3))
         with numpyro.plate("filt", n_filt):
             mean_log_amp_prime = numpyro.sample(
-                "mean_log_Aprime", dist.Uniform(0, jnp.log(1e3))
+                "mean_log_Aprime",
+                dist.Uniform(-jnp.log(1e3), jnp.log(1e3)),
             )
             sigma_log_amp_prime = numpyro.sample(
-                "sigma_log_Aprime", dist.HalfCauchy(0.5)
+                "sigma_log_Aprime", dist.HalfNormal(2.0)
             )
             mean_alpha_0 = numpyro.sample(
                 "mean_alpha_0", dist.Uniform(min_mean_alpha_0, max_mean_alpha_0)
             )
-            sigma_alpha_0 = numpyro.sample("sigma_alpha_0", dist.HalfCauchy(0.3))
+            sigma_alpha_0 = numpyro.sample("sigma_alpha_0", dist.HalfNormal(0.5))
 
         if correlation_structure == "mvn":
             # Full MVN with correlations
@@ -400,6 +562,7 @@ def sample_hierarchical_params(
                 mean_log_amp_prime,
                 sigma_log_amp_prime,
                 sample_correlations=True,
+                t0_err=t0_err,
             )
         else:  # independent
             # Independent hierarchical priors
@@ -413,6 +576,7 @@ def sample_hierarchical_params(
                 mean_log_amp_prime,
                 sigma_log_amp_prime,
                 sample_correlations=False,
+                t0_err=t0_err,
             )
 
     else:
@@ -478,7 +642,7 @@ def summarize_priors(model_structure: str, prior_config: dict, n_filt: int, n_ob
         # ── Copula display (all three keys + corr) ──
         copula_mode = (
             pop_info is not None
-            and all(k in pop_info for k in ("t_rise", "alpha_0", "log_Aprime"))
+            and all(k in pop_info for k in ("alpha_0", "log_Aprime", "t_rise"))
             and pop_info.get("corr") is not None
         )
 
@@ -503,7 +667,8 @@ def summarize_priors(model_structure: str, prior_config: dict, n_filt: int, n_ob
                 if not np.isnan(a_means[i]):
                     _row(
                         label,
-                        f"Normal(μ={a_means[i]:.3g}, σ={a_sigmas[i]:.3g}) via Copula",
+                        f"TruncatedNormal(μ={a_means[i]:.3g}, σ={a_sigmas[i]:.3g}, "
+                        f"low=1+EPS) via Copula",
                         scope_alpha_0,
                     )
                 else:
@@ -615,7 +780,7 @@ def summarize_priors(model_structure: str, prior_config: dict, n_filt: int, n_ob
             if pop_info:
                 corr_tag = " with correlations" if pop_info.get("corr") else ""
                 specified = [
-                    k for k in ("t_rise", "alpha_0", "log_Aprime") if k in pop_info
+                    k for k in ("alpha_0", "log_Aprime", "t_rise") if k in pop_info
                 ]
                 _row(
                     "pop. prior",
@@ -632,23 +797,27 @@ def summarize_priors(model_structure: str, prior_config: dict, n_filt: int, n_ob
 
         print("\n  Hyperpriors:")
         _row("mean_t_rise", "Uniform(5.0, 35.0)", "")
-        _row("sigma_t_rise", "HalfCauchy(1.5)", "")
+        _row("sigma_t_rise", "HalfNormal(5.0)", "")
         _row("mean_alpha_0", "Uniform(1+EPS, 4)", "[n_filt]")
-        _row("sigma_alpha_0", "HalfCauchy(0.3)", "[n_filt]")
-        _row("mean_log_Aprime", "Uniform(0, log(1000))", "[n_filt]")
-        _row("sigma_log_Aprime", "HalfCauchy(0.5)", "[n_filt]")
+        _row("sigma_alpha_0", "HalfNormal(0.5)", "[n_filt]")
+        _row("mean_log_Aprime", "Uniform(-log(1000), log(1000))", "[n_filt]")
+        _row("sigma_log_Aprime", "HalfNormal(2.0)", "[n_filt]")
 
         if corr_struct == "mvn":
-            _row("chol_corr", f"LKJCholesky({d}, concentration=1.0)", "")
+            _row("chol_corr", f"LKJCholesky({d}, concentration=2.0)", "")
         else:
             _row("corr", "none (diagonal)", "")
 
         print("\n  Per-object conditionals:")
         tag = f"MVN({d}-dim, µ, Σ)" if corr_struct == "mvn" else "independent Normals"
         _row("theta", tag, "[n_obj]")
-        _row("t_rise", "TruncatedNormal(µ₁, σ₁, low=EPS)", "[n_obj]")
-        _row("alpha_0", "TruncatedNormal(µ₂₋₃, σ₂₋₃, low=1+EPS)", "[n_obj x n_filt]")
-        _row("log_Aprime", "Normal(µ₄₋₅, σ₄₋₅)", "[n_obj x n_filt]")
+        _row(
+            "alpha_0",
+            "TruncatedNormal(µ_alpha, σ_alpha, low=1+EPS) via Gaussian copula",
+            "[n_obj x n_filt]",
+        )
+        _row("log_Aprime", "Normal(µ_logA, σ_logA) via Gaussian copula", "[n_obj x n_filt]")
+        _row("t_rise", "Gaussian copula marginal (clip EPS)", "[n_obj]")
 
     print(f"{'=' * 80}\n")
 
@@ -689,13 +858,13 @@ def build_population_informed_params(prior_config: dict, n_filt: int) -> dict:
         return {"type": "none"}
 
     # ── Copula mode: all three param keys present + correlation matrix ──
-    has_all_keys = all(k in pop for k in ("t_rise", "alpha_0", "log_Aprime"))
+    has_all_keys = all(k in pop for k in ("alpha_0", "log_Aprime", "t_rise"))
     if has_all_keys and pop.get("corr") is not None:
         return _build_copula_params(pop, prior_config, n_filt)
 
     # ── Legacy modes: independent or MVN over specified params ──
-    # Collect specified parameters in canonical order: scalar first, then
-    # per-filter parameters expanded across filters.
+    # Collect specified parameters in the canonical t_rise-last order:
+    # alpha_0, (alpha_1), log_Aprime, then t_rise.
     param_order = []  # list of (name, is_per_filter, n_elements)
     means_flat = []
     sigmas_flat = []
@@ -716,9 +885,9 @@ def build_population_informed_params(prior_config: dict, n_filt: int) -> dict:
         means_flat.extend(spec["mean"])
         sigmas_flat.extend(spec["sigma"])
 
-    _add_scalar("t_rise")
     _add_per_filter("alpha_0")
     _add_per_filter("log_Aprime")
+    _add_scalar("t_rise")
 
     if not param_order:
         return {"type": "none"}
@@ -769,22 +938,19 @@ def _build_copula_params(pop: dict, prior_config: dict, n_filt: int) -> dict:
 
     specs = []
 
-    # ── t_rise (1 scalar dim) ──
-    t_mean = pop["t_rise"].get("mean")
-    t_sigma = pop["t_rise"].get("sigma")
-    if t_mean is not None:
-        specs.append({"type": "normal", "mean": float(t_mean), "sigma": float(t_sigma)})
-    else:
-        t_min = prior_config.get("t_rise_min", EPS)
-        t_max = prior_config.get("t_rise_max", 40)
-        specs.append({"type": "uniform", "low": float(t_min), "high": float(t_max)})
-
     # ── alpha_0 (n_filt dims) ──
     alpha_means = list(pop["alpha_0"]["mean"])
     alpha_sigmas = list(pop["alpha_0"]["sigma"])
     for m, s in zip(alpha_means, alpha_sigmas):
         if m is not None:
-            specs.append({"type": "normal", "mean": float(m), "sigma": float(s)})
+            specs.append(
+                {
+                    "type": "truncated_normal",
+                    "mean": float(m),
+                    "sigma": float(s),
+                    "low": 1.0 + EPS,
+                }
+            )
         else:
             a_min = 1.0 + EPS
             a_max = float(prior_config.get("max_alpha_0", 5))
@@ -799,6 +965,16 @@ def _build_copula_params(pop: dict, prior_config: dict, n_filt: int) -> dict:
             specs.append({"type": "normal", "mean": float(m), "sigma": float(s)})
         else:
             specs.append({"type": "uniform", "low": 0.0, "high": logA_high})
+
+    # ── t_rise (1 scalar dim) ──
+    t_mean = pop["t_rise"].get("mean")
+    t_sigma = pop["t_rise"].get("sigma")
+    if t_mean is not None:
+        specs.append({"type": "normal", "mean": float(t_mean), "sigma": float(t_sigma)})
+    else:
+        t_min = prior_config.get("t_rise_min", EPS)
+        t_max = prior_config.get("t_rise_max", 40)
+        specs.append({"type": "uniform", "low": float(t_min), "high": float(t_max)})
 
     # ── Correlation matrix ──
     corr_raw = pop.get("corr")

@@ -11,6 +11,19 @@ from snia_rise.ztf_lc import SampleConfig, ZTFLib
 
 numpyro.enable_x64()
 
+SMALL_SAMPLE_SN_TYPES = {"02cx", "02es", "03fg", "91bg"}
+SMALL_SAMPLE_TARGET_ACCEPT_PROB = 0.95
+
+
+def resolve_target_accept_prob(sn_type, early_coverage, override=None):
+    """Resolve the NUTS target acceptance probability by sample type."""
+    if override is not None:
+        return float(override)
+    if sn_type in SMALL_SAMPLE_SN_TYPES:
+        return SMALL_SAMPLE_TARGET_ACCEPT_PROB
+    return 0.8 if early_coverage else 0.6
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -92,6 +105,36 @@ if __name__ == "__main__":
         type=int,
         default=2000,
         help="Number of warmup steps (default: 2000)",
+    )
+    parser.add_argument(
+        "--no-sa-warmup",
+        default=False,
+        action="store_true",
+        help="Bypass the Simulated Annealing warmup and initialize chains from the median prior.",
+    )
+    parser.add_argument(
+        "--target-accept-prob",
+        type=float,
+        default=None,
+        help="Override NUTS target acceptance probability (default: 0.95 for 91bg/03fg/02cx/02es; 0.8 early-coverage else 0.6 for full samples)",
+    )
+    parser.add_argument(
+        "--mass-matrix",
+        choices=["hyper", "diagonal", "full"],
+        default="hyper",
+        help="Dense mass-matrix mode (default: hyper)",
+    )
+    parser.add_argument(
+        "--init-jitter-scale",
+        type=float,
+        default=0.05,
+        help="Per-chain jitter in unconstrained initialization space (default: 0.05; 0 disables)",
+    )
+    parser.add_argument(
+        "--sa-warmup-steps",
+        type=int,
+        default=None,
+        help="Optional override for the number of SA warmup samples",
     )
     parser.add_argument(
         "--num_samples",
@@ -300,13 +343,22 @@ if __name__ == "__main__":
             if args.no_t0_err:
                 ztflib.t0_err = None
 
-            target_accept_prob = 0.8 if args.early_coverage else 0.6
+            target_accept_prob = resolve_target_accept_prob(
+                args.sn_type,
+                args.early_coverage,
+                args.target_accept_prob,
+            )
 
             # Build prior_config (optionally from YAML)
             prior_config = dict(
                 rise_model=args.model,
                 sample_beta=args.sample_beta,
+                use_sa_warmup=not args.no_sa_warmup,
+                mass_matrix=args.mass_matrix,
+                init_jitter_scale=args.init_jitter_scale,
             )
+            if args.sa_warmup_steps is not None:
+                prior_config["sa_warmup_steps"] = args.sa_warmup_steps
             if args.prior_config is not None:
                 config_path = Path(args.prior_config)
                 if not config_path.is_absolute():
@@ -324,7 +376,6 @@ if __name__ == "__main__":
                 ),
                 random_seed=114514,
                 prior_config=prior_config,
-                debug_save=False,
             )
 
             # Save the posterior

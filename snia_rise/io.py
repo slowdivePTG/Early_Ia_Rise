@@ -124,6 +124,9 @@ class LightCurveRecord:
         t0_err = self.metadata.get("t0_err")
         if t0_err is not None:
             t0_err = float(t0_err)
+        z = self.metadata.get("redshift", self.metadata.get("z"))
+        if z is not None:
+            z = float(z)
 
         from .model.lightcurve import SNLightCurve
 
@@ -133,6 +136,7 @@ class LightCurveRecord:
             t0_err=t0_err,
             ztfid=self.object_id,
             filt_classes_global=list(range(1, len(self.filter_order) + 1)),
+            z=z,
         )
 
 

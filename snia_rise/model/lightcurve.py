@@ -18,6 +18,119 @@ from .model_structure import (
     pooled_model,
     unpooled_model,
 )
+from .priors import (
+    truncated_normal_icdf_from_unit_normal,
+    truncated_normal_unit_normal_from_value,
+)
+
+
+_INIT_DETERMINISTIC_SITES = {
+    "t_rise_eff",
+    "t_rise",
+    "t_fl",
+    "alpha_0",
+    "log_Aprime",
+    "Aprime",
+    "Sigma",
+    "Corr",
+    "beta",
+}
+
+
+def _flatten_posterior_array(value):
+    """Flatten chain/draw dimensions to one leading sample dimension."""
+    if isinstance(value, xr.DataArray):
+        dims = list(value.dims)
+        if "chain" in dims and "draw" in dims:
+            other = [d for d in dims if d not in ("chain", "draw")]
+            data = np.asarray(value.transpose("chain", "draw", *other).values)
+            return data.reshape((-1,) + data.shape[2:])
+        return np.asarray(value.values)
+    return np.asarray(value)
+
+
+def _component_1d(value):
+    data = _flatten_posterior_array(value)
+    if data.ndim > 1 and all(size == 1 for size in data.shape[1:]):
+        data = data.reshape(data.shape[0])
+    return np.asarray(data, dtype=float)
+
+
+def _component_2d(value):
+    data = _flatten_posterior_array(value)
+    if data.ndim == 1:
+        data = data[:, None]
+    return np.asarray(data, dtype=float)
+
+
+def _sample_component(container, names):
+    if container is None:
+        return None
+    for name in names:
+        try:
+            return container[name]
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def _recover_true_t_rise_arrays(
+    Theta, Sigma, u_x, t_rise_eff, t0_err, rng_seed=0
+):
+    """Exact Gaussian conditioning with native t_rise-last ordering.
+
+    ``u_x`` contains unit-normal copula scores for the non-rise-time
+    coordinates, ordered ``[alpha_0..., (alpha_1...), log_Aprime...]``.
+    """
+    Theta = jnp.asarray(Theta, dtype=jnp.float64)
+    Sigma = jnp.asarray(Sigma, dtype=jnp.float64)
+    u_x = jnp.asarray(u_x, dtype=jnp.float64)
+    t_rise_eff = jnp.asarray(t_rise_eff, dtype=jnp.float64)
+    t0_err = jnp.asarray(t0_err, dtype=jnp.float64)
+
+    Sigma_xx = Sigma[..., :-1, :-1]
+    Sigma_rx = Sigma[..., -1, :-1]
+    Sigma_rr = Sigma[..., -1, -1]
+
+    sigma_x = jnp.sqrt(
+        jnp.diagonal(Sigma_xx, axis1=-2, axis2=-1)
+    )  # (S, D - 1)
+    delta_x = sigma_x[:, None, :] * u_x
+
+    v = jnp.linalg.solve(
+        Sigma_xx[:, None, :, :], delta_x[..., None]
+    )[..., 0]
+    mu_r_given_x = Theta[:, None, -1] + jnp.einsum(
+        "sd,skd->sk", Sigma_rx, v
+    )
+
+    w = jnp.linalg.solve(
+        Sigma_xx, Sigma_rx[..., None]
+    )[..., 0]
+    var_r_given_x = Sigma_rr - jnp.einsum("sd,sd->s", Sigma_rx, w)
+
+    var_t0 = t0_err[None, :] ** 2
+    denom = var_r_given_x[:, None] + var_t0
+    safe_denom = jnp.where(denom > 0, denom, 1.0)
+    var_post = jnp.where(
+        denom > 0,
+        (var_r_given_x[:, None] * var_t0) / safe_denom,
+        0.0,
+    )
+    mu_post = jnp.where(
+        denom > 0,
+        (
+            var_r_given_x[:, None] * t_rise_eff
+            + var_t0 * mu_r_given_x
+        )
+        / safe_denom,
+        t_rise_eff,
+    )
+
+    key = jax.random.PRNGKey(0 if rng_seed is None else rng_seed)
+    sd_post = jnp.sqrt(var_post)
+    t_rise_samples = mu_post + sd_post * jax.random.normal(key, mu_post.shape)
+    return t_rise_samples, mu_post, sd_post
 
 ####################################################################################################
 ################# Class to organize the light curve data and perform MCMC sampling #################
@@ -36,10 +149,16 @@ class SNLightCurve(object):
         t0_err: float = None,
         ztfid: str = None,
         filt_classes_global: list = None,
+        z: float = None,
     ) -> None:
         try:
             self.ID = ztfid
-            self.t0_err = t0_err
+            self.z = None if z is None else float(z)
+            self.t0_err_obs = None if t0_err is None else float(t0_err)
+            self.t0_err = self.t0_err_obs
+            # t0_err enters the model through rest-frame light-curve phases.
+            if self.t0_err is not None and self.z is not None:
+                self.t0_err = self.t0_err / (1.0 + self.z)
 
             # observations between 40% and 100% of max flux
             self.lc_early = self._init_lc_package(lc_early)
@@ -177,7 +296,9 @@ class SNLightCurve(object):
         # instead of generic names like dim_0, dim_1.
         dims = {
             "t_rise": ["obj"],
+            "t_rise_eff": ["obj"],
             "t_fl": ["obj"],
+            "z_t0": ["obj"],
             "alpha_0": ["obj", "filt"],
             "Aprime": ["obj", "filt"],
             "log_Aprime": ["obj", "filt"],
@@ -236,7 +357,7 @@ class SNLightCurve(object):
             dims=dims,
             coords=coords,
         )
-        self.post_sample = self.inf_data.posterior
+        self.post_sample = self.drop_nuisances(self.inf_data.posterior)
 
     def plot_lc(
         self,
@@ -421,6 +542,7 @@ class SNLightCurveLib(object):
         ztfid_lib: list = None,
         t0_err: list = None,
         sampling_model: str = "hierarchical",
+        z: list = None,
     ) -> None:
         self.lc_library: list[SNLightCurve] = []
         self.ztfid_lib: list = ztfid_lib if ztfid_lib is not None else []
@@ -438,7 +560,16 @@ class SNLightCurveLib(object):
         if lc_early_lib is None:
             return
 
-        self.t0_err = np.array(t0_err, dtype=float) if t0_err is not None else None
+        if z is None:
+            z_lib = [None] * len(lc_early_lib)
+        else:
+            z_array = np.asarray(z, dtype=float)
+            if z_array.ndim == 0:
+                z_lib = [float(z_array)] * len(lc_early_lib)
+            else:
+                z_lib = z_array.reshape(-1).tolist()
+            if len(z_lib) != len(lc_early_lib):
+                raise ValueError("z must have one value per object")
         if t0_err is None:
             t0_err = [None] * len(lc_early_lib)
 
@@ -458,6 +589,7 @@ class SNLightCurveLib(object):
                         ztfid=ztfid_lib[k],
                         t0_err=t0_err[k],
                         filt_classes_global=filt_classes_global,
+                        z=z_lib[k],
                     )
                 )
         elif lc_peak_lib is not None:
@@ -468,6 +600,7 @@ class SNLightCurveLib(object):
                         lc_peak=lc_peak_lib[k],
                         t0_err=t0_err[k],
                         filt_classes_global=filt_classes_global,
+                        z=z_lib[k],
                     )
                 )
         elif ztfid_lib is not None:
@@ -478,6 +611,7 @@ class SNLightCurveLib(object):
                         ztfid=ztfid_lib[k],
                         t0_err=t0_err[k],
                         filt_classes_global=filt_classes_global,
+                        z=z_lib[k],
                     )
                 )
         else:
@@ -487,8 +621,17 @@ class SNLightCurveLib(object):
                         lc_early=lc_early,
                         t0_err=t0_err[k],
                         filt_classes_global=filt_classes_global,
+                        z=z_lib[k],
                     )
                 )
+
+        t0_err_children = [lc.t0_err for lc in self.lc_library]
+        if any(value is not None for value in t0_err_children):
+            if not all(value is not None for value in t0_err_children):
+                raise ValueError("t0_err must be provided for all objects or for none")
+            self.t0_err = np.array(t0_err_children, dtype=float)
+        else:
+            self.t0_err = None
 
         # Identify n_filt: number of filter slots globally
         n_filt = self.n_filt_global
@@ -560,27 +703,27 @@ class SNLightCurveLib(object):
             if n_filt > 0:
                 for i in range(n_filt):
                     sample[f"corr_t_rise_alpha_flt{i + 1}"] = sample["Corr"][
-                        ..., i + 1, 0
+                        ..., -1, i
                     ]
                     sample[f"corr_t_rise_log_Aprime_flt{i + 1}"] = sample["Corr"][
-                        ..., i + n_filt + 1, 0
+                        ..., -1, n_filt + i
                     ]
                     sample[f"corr_alpha_log_Aprime_flt{i + 1}"] = sample["Corr"][
-                        ..., i + 1, i + n_filt + 1
+                        ..., i, n_filt + i
                     ]
                     for j in range(i + 1, n_filt):
                         sample[f"corr_alpha_flt{i + 1}_flt{j + 1}"] = sample["Corr"][
-                            ..., i + 1, j + 1
+                            ..., i, j
                         ]
                         sample[f"corr_t_rise_alpha_flt{i + 1}-flt{j + 1}"] = (
-                            sample["Sigma"][..., i + 1, 0]
-                            - sample["Sigma"][..., j + 1, 0]
+                            sample["Sigma"][..., -1, i]
+                            - sample["Sigma"][..., -1, j]
                         ) / (
-                            sample["Sigma"][..., 0, 0]
+                            sample["Sigma"][..., -1, -1]
                             * (
-                                sample["Sigma"][..., i + 1, i + 1]
-                                + sample["Sigma"][..., j + 1, j + 1]
-                                - 2 * sample["Sigma"][..., i + 1, j + 1]
+                                sample["Sigma"][..., i, i]
+                                + sample["Sigma"][..., j, j]
+                                - 2 * sample["Sigma"][..., i, j]
                             )
                         ) ** 0.5
 
@@ -727,6 +870,8 @@ class SNLightCurveLib(object):
 
             # t_fl: (n_chains, n_samples, n_obj)
             lc.post_sample["t_rise"] = self.post_sample["t_rise"][..., k]
+            if "t_rise_eff" in self.post_sample:
+                lc.post_sample["t_rise_eff"] = self.post_sample["t_rise_eff"][..., k]
             lc.post_sample["t_fl"] = self.post_sample["t_fl"][..., k]
             if "t_thresh" in self.post_sample.keys():
                 lc.post_sample["t_thresh"] = self.post_sample["t_thresh"][
@@ -1002,22 +1147,20 @@ class SNLightCurveLib(object):
         running_params: dict,
         prior_config: dict,
         num_warmup: int,
-        num_chains: int,
-        chain_method: str,
-        nuts_params: dict,
         rng_key,
         model_structure: str,
-        debug_save: bool,
-        debug_dir: str | None,
-        debug_basename: str | None,
     ):
-        """Run warmup stages: SA warmup and/or warmup without t0_err."""
+        """Run the optional SA warmup and return the main sampler initialization."""
 
-        if "hierarchical" in model_structure:
-            print("\nSimulated Annealing warmup...")
-            running_params_sa = running_params.copy()
-            running_params_sa["t0_err"] = jnp.zeros_like(running_params["t"])
-            num_sa = int(num_warmup * 0.1)
+        use_sa_warmup = bool(prior_config.get("use_sa_warmup", True))
+        if use_sa_warmup and "hierarchical" in model_structure:
+            num_sa = int(
+                prior_config.get(
+                    "sa_warmup_steps",
+                    max(200, int(num_warmup)),
+                )
+            )
+            print(f"\nSimulated Annealing warmup ({num_sa} samples)...")
 
             rng_key, sa_key = jax.random.split(rng_key)
 
@@ -1032,104 +1175,64 @@ class SNLightCurveLib(object):
                 num_chains=1,
                 chain_method="sequential",
             )
-            sampler_sa.run(sa_key, **running_params_sa, prior_config=prior_config)
+            sampler_sa.run(sa_key, **running_params, prior_config=prior_config)
 
-            # Use median of late SA window for initialization
             samples_sa = sampler_sa.get_samples()
-            late_frac = (0.2, 0.1)
-            start = int(jnp.floor((1.0 - late_frac[0]) * num_sa))
-            start = int(jnp.clip(start, 0, max(num_sa - 1, 0)))
-            end = int(jnp.floor((1.0 - late_frac[1]) * num_sa))
-            end = int(jnp.clip(end, 0, max(num_sa - 1, 0)))
+            if num_sa < 1:
+                init_strategy_main = init_to_median_with_alpha0(alpha_0_init=2.0)
+            else:
+                late_frac = (0.2, 0.1)
+                start = int(np.floor((1.0 - late_frac[0]) * num_sa))
+                start = int(np.clip(start, 0, max(num_sa - 1, 0)))
+                end = int(np.floor((1.0 - late_frac[1]) * num_sa))
+                end = int(np.clip(end, 0, max(num_sa - 1, 0)))
+                if end <= start:
+                    start = max(0, num_sa - 1)
+                    end = num_sa
 
-            init_values_warmup = {}
-            for k, v in samples_sa.items():
-                v_win = v[start:end]
-                init_values_warmup[k] = jnp.median(v_win, axis=0)
+                # Evaluate the exact joint density over the late SA window and
+                # start from its highest-density draw.  Deterministic sites are
+                # diagnostics, not latent coordinates.
+                sample_values_sa = {
+                    k: jnp.asarray(v)
+                    for k, v in samples_sa.items()
+                    if k not in _INIT_DETERMINISTIC_SITES
+                }
+                late_params = {
+                    k: v[start:end] for k, v in sample_values_sa.items()
+                }
+                model_kwargs = dict(running_params)
+                model_kwargs["prior_config"] = prior_config
 
-            for k, v in init_values_warmup.items():
-                if not jnp.all(jnp.isfinite(v)):
-                    raise ValueError(f"Non-finite value found in {k}")
+                from numpyro.infer.util import log_density
 
-            init_strategy_warmup = infer.init_to_value(values=init_values_warmup)
+                def _joint_log_density(params):
+                    log_joint, _ = log_density(kernel, (), model_kwargs, params)
+                    return log_joint
+
+                log_densities = jax.vmap(_joint_log_density)(late_params)
+                finite = jnp.isfinite(log_densities)
+                if not jnp.any(finite):
+                    raise ValueError("No finite SA log densities in late window")
+                rep_idx = start + int(
+                    jnp.argmax(jnp.where(finite, log_densities, -jnp.inf))
+                )
+
+                init_values_warmup = {
+                    k: v[rep_idx] for k, v in sample_values_sa.items()
+                }
+                for k, v in init_values_warmup.items():
+                    if not jnp.all(jnp.isfinite(v)):
+                        raise ValueError(f"Non-finite value found in {k}")
+
+                init_strategy_main = infer.init_to_value(values=init_values_warmup)
 
             del sampler_sa, samples_sa
 
         else:
-            num_sa = 0
-            init_strategy_warmup = init_to_median_with_alpha0(alpha_0_init=2.0)
+            init_strategy_main = init_to_median_with_alpha0(alpha_0_init=2.0)
 
-        if self.t0_err is not None:
-            print("\nWarmup without t0_err...")
-            running_params_no_t0_err = running_params.copy()
-            running_params_no_t0_err["t0_err"] = jnp.zeros_like(running_params["t"])
-            num_no_t0_err = int(num_warmup * 0.25)
-
-            rng_key, no_t0_err_key = jax.random.split(rng_key)
-
-            if chain_method == "vectorized":
-                print("Doubling the number of chains for exploration")
-                num_chains_warmup = num_chains * 2
-            else:
-                num_chains_warmup = num_chains
-
-            sampler_no_t0_err = infer.MCMC(
-                infer.NUTS(
-                    kernel,
-                    init_strategy=init_strategy_warmup,
-                    **nuts_params,
-                ),
-                num_warmup=num_no_t0_err,
-                num_samples=max(int(num_no_t0_err * 0.1), 1),
-                num_chains=num_chains_warmup,
-                chain_method=chain_method,
-            )
-            sampler_no_t0_err.run(
-                no_t0_err_key,
-                **running_params_no_t0_err,
-                prior_config=prior_config,
-                extra_fields=("num_steps", "energy", "accept_prob"),
-            )
-
-            samples_no_t0_err = sampler_no_t0_err.get_samples()
-            init_values_no_t0_err = {
-                k: jnp.median(v, axis=0) for k, v in samples_no_t0_err.items()
-            }
-            init_strategy_main = infer.init_to_value(values=init_values_no_t0_err)
-
-            # Optional: save only warmup posterior (xarray) via ArviZ
-            if debug_save:
-                from pathlib import Path
-
-                import arviz as az
-
-                save_dir = (
-                    Path(debug_dir)
-                    if debug_dir
-                    else Path(__file__).resolve().parent / "debug"
-                )
-                save_dir.mkdir(parents=True, exist_ok=True)
-                post_warmup = az.from_numpyro(sampler_no_t0_err).posterior.astype(
-                    "float16"
-                )
-                post_warmup.to_netcdf(
-                    save_dir / f"{debug_basename}_warmup_no_t0_err.nc"
-                )
-
-                # Save extra fields (if available)
-                extra = sampler_no_t0_err.get_extra_fields()
-                if extra:
-                    np.savez_compressed(
-                        save_dir / f"{debug_basename}_extra_fields.npz",
-                        **{k: np.array(v) for k, v in extra.items()},
-                    )
-
-            del sampler_no_t0_err, samples_no_t0_err
-        else:
-            num_no_t0_err = 0
-            init_strategy_main = init_strategy_warmup
-
-        return init_strategy_main, num_no_t0_err, rng_key
+        return init_strategy_main, rng_key
 
     def _run_main_sampling(
         self,
@@ -1143,7 +1246,6 @@ class SNLightCurveLib(object):
         chain_method: str,
         nuts_params: dict,
         init_strategy_main,
-        effective_warmup: int,
         model_structure: str,
         rng_key,
     ):
@@ -1165,16 +1267,64 @@ class SNLightCurveLib(object):
         else:
             dense_mass_site = []
 
+        mass_matrix_setting = prior_config.get(
+            "mass_matrix",
+            prior_config.get("dense_mass", "hyper"),
+        )
+        if isinstance(mass_matrix_setting, (list, tuple)):
+            dense_mass = list(mass_matrix_setting)
+        elif isinstance(mass_matrix_setting, bool):
+            dense_mass = mass_matrix_setting
+        else:
+            mass_matrix_label = str(mass_matrix_setting).lower()
+            if mass_matrix_label in ("hyper", "hyperparameters", "site", "default"):
+                dense_mass = dense_mass_site
+            elif mass_matrix_label in ("diagonal", "diag", "false", "none"):
+                dense_mass = False
+            elif mass_matrix_label in ("full", "dense", "true"):
+                dense_mass = True
+            else:
+                raise ValueError(
+                    f"Unknown mass_matrix setting {mass_matrix_setting!r}; "
+                    "use 'hyper', 'diagonal', or 'full'."
+                )
+
         rng_key, main_key = jax.random.split(rng_key)
+        init_jitter_scale = float(prior_config.get("init_jitter_scale", 0.0))
+        init_params = None
+        if init_jitter_scale > 0 and num_chains > 1:
+            from numpyro.infer.util import initialize_model
+
+            model_kwargs = dict(running_params)
+            model_kwargs["prior_config"] = prior_config
+            init_key, main_key, jitter_key = jax.random.split(main_key, 3)
+            model_info = initialize_model(
+                init_key,
+                kernel,
+                init_strategy=init_strategy_main,
+                model_args=(),
+                model_kwargs=model_kwargs,
+            )
+            base_z = model_info.param_info.z
+            chain_keys = jax.random.split(jitter_key, num_chains)
+
+            def _jitter_leaf(leaf):
+                leaf = jnp.asarray(leaf)
+                noise = jax.vmap(
+                    lambda key: jax.random.normal(key, jnp.shape(leaf))
+                )(chain_keys)
+                return leaf[None, ...] + init_jitter_scale * noise
+
+            init_params = jax.tree.map(_jitter_leaf, base_z)
 
         self.sampler = infer.MCMC(
             infer.NUTS(
                 kernel,
                 init_strategy=init_strategy_main,
-                dense_mass=dense_mass_site,
+                dense_mass=dense_mass,
                 **nuts_params,
             ),
-            num_warmup=effective_warmup,
+            num_warmup=num_warmup,
             num_samples=num_samples * thinning,
             thinning=thinning,
             num_chains=num_chains,
@@ -1184,24 +1334,122 @@ class SNLightCurveLib(object):
             main_key,
             **running_params,
             prior_config=prior_config,
-            extra_fields=("num_steps", "energy", "accept_prob"),
+            extra_fields=(
+                "num_steps",
+                "energy",
+                "accept_prob",
+                "diverging",
+                "adapt_state.step_size",
+            ),
+            init_params=init_params,
         )
 
         return rng_key
 
     def _check_sampler_health(self, nuts_params: dict):
         """Check sampler diagnostics and report health status."""
-        extra = self.sampler.get_extra_fields()
-        num_steps = extra["num_steps"]
-        accept_probs = extra["accept_prob"]
-        energies = extra["energy"]
+        extra = self.sampler.get_extra_fields(group_by_chain=True)
+
+        def _as_chain_matrix(values):
+            arr = np.asarray(values)
+            if arr.ndim == 0:
+                return arr.reshape(1, 1)
+            if arr.ndim == 1:
+                return arr.reshape(1, -1)
+            if arr.ndim > 2:
+                return arr.reshape(arr.shape[0], -1)
+            return arr
+
+        num_steps = _as_chain_matrix(extra["num_steps"])
+        accept_probs = _as_chain_matrix(extra["accept_prob"])
+        energies = _as_chain_matrix(extra["energy"])
+        if "diverging" in extra:
+            diverging = _as_chain_matrix(extra["diverging"]).astype(bool)
+        else:
+            diverging = np.zeros_like(num_steps, dtype=bool)
+
+        n_chains = num_steps.shape[0]
+        div_by_chain = np.sum(diverging, axis=1).astype(int)
+        accept_by_chain = np.mean(accept_probs, axis=1)
+        max_steps_by_chain = np.max(num_steps, axis=1)
+        depth_by_chain = np.log2(np.maximum(max_steps_by_chain, 1))
+        ebfmi_by_chain = []
+        for chain_idx in range(n_chains):
+            energy_chain = energies[chain_idx].astype(float)
+            energy_var = np.var(energy_chain)
+            energy_diff = np.diff(energy_chain)
+            ebfmi_by_chain.append(
+                float(np.var(energy_diff) / energy_var)
+                if energy_var > 0 and energy_diff.size > 0
+                else np.nan
+            )
+        ebfmi_by_chain = np.asarray(ebfmi_by_chain)
+
+        raw_step_size = extra.get("adapt_state.step_size", None)
+        if raw_step_size is None:
+            step_by_chain = np.full(n_chains, np.nan)
+        else:
+            raw_step_size = np.asarray(raw_step_size, dtype=float)
+            if raw_step_size.ndim == 1:
+                if raw_step_size.size == n_chains:
+                    step_by_chain = raw_step_size
+                elif raw_step_size.size == n_chains * num_steps.shape[1]:
+                    step_by_chain = raw_step_size.reshape(
+                        n_chains, num_steps.shape[1]
+                    )[:, -1]
+                else:
+                    step_by_chain = np.full(n_chains, np.nan)
+            else:
+                reshaped = raw_step_size.reshape(raw_step_size.shape[0], -1)
+                step_by_chain = reshaped[:, -1]
+
+        median_steps_by_chain = np.median(num_steps, axis=1)
+        p95_steps_by_chain = np.percentile(num_steps, 95, axis=1)
+        max_steps_limit = 2 ** nuts_params.get("max_tree_depth", 10) - 1
+        saturation_by_chain = np.mean(
+            num_steps >= max_steps_limit, axis=1
+        )
 
         print("\n--- Sampler Health Check ---")
+        print("\nPer-chain diagnostics:")
+        print(
+            f"{'chain':>5} {'divergences':>12} {'mean_accept':>12} "
+            f"{'median_steps':>13} {'p95_steps':>10} {'sat_frac':>9} "
+            f"{'max_steps':>10} {'max_depth':>10} {'EBFMI':>9} "
+            f"{'step_size':>10}"
+        )
+        for chain_idx in range(n_chains):
+            print(
+                f"{chain_idx:5d} {int(div_by_chain[chain_idx]):12d} "
+                f"{accept_by_chain[chain_idx]:12.3f} "
+                f"{median_steps_by_chain[chain_idx]:13.1f} "
+                f"{p95_steps_by_chain[chain_idx]:10.1f} "
+                f"{saturation_by_chain[chain_idx]:9.4f} "
+                f"{int(max_steps_by_chain[chain_idx]):10d} "
+                f"{depth_by_chain[chain_idx]:10.2f} "
+                f"{ebfmi_by_chain[chain_idx]:9.3f} "
+                f"{step_by_chain[chain_idx]:10.3g}"
+            )
+        total_divergences = int(np.sum(div_by_chain))
+        avg_accept = float(np.mean(accept_by_chain))
+        min_accept = float(np.min(accept_by_chain))
+        finite_ebfmi = ebfmi_by_chain[np.isfinite(ebfmi_by_chain)]
+        min_ebfmi = float(np.min(finite_ebfmi)) if finite_ebfmi.size > 0 else np.nan
 
         # Flag A: Max Tree Depth (Truncation)
-        max_steps_limit = 2 ** nuts_params.get("max_tree_depth", 10)
-        pct_at_limit = np.mean(num_steps >= max_steps_limit) * 100
-        print(f"   Maximum tree depth reached: {np.log2(np.max(num_steps)):.0f}")
+        pct_at_limit = float(np.mean(num_steps >= max_steps_limit) * 100)
+        print(
+            f"\n   Overall: divergences={total_divergences}, "
+            f"mean_accept={avg_accept:.3f}, "
+            f"max_steps={int(np.max(max_steps_by_chain))} "
+            f"(depth={np.log2(max(float(np.max(max_steps_by_chain)), 1)):.2f}), "
+            f"min_EBFMI={min_ebfmi:.3f}, pct_at_limit={pct_at_limit:.2f}%"
+        )
+        if total_divergences > 0:
+            print(
+                f"⚠️  WARNING: {total_divergences} divergences detected "
+                f"on chains {np.where(div_by_chain > 0)[0].tolist()}."
+            )
         if pct_at_limit > 5:
             print(
                 f"⚠️  WARNING: {pct_at_limit:.1f}% of samples hit max_tree_depth ({max_steps_limit} steps)."
@@ -1211,47 +1459,144 @@ class SNLightCurveLib(object):
             )
 
         # Flag B: E-BFMI (Energy Flow)
-        energy_diff = np.diff(energies)
-        ebfmi = np.var(energy_diff) / np.var(energies)
-        if ebfmi < 0.3:
-            print(f"⚠️  WARNING: Low E-BFMI ({ebfmi:.2f}).")
+        if finite_ebfmi.size > 0 and min_ebfmi < 0.3:
+            print(f"⚠️  WARNING: Low E-BFMI ({min_ebfmi:.2f}).")
             print(
                 "   The sampler is struggling to explore the tails. Check for high correlations."
             )
 
         # Flag C: Acceptance Rate
-        avg_accept = np.mean(accept_probs)
-        if avg_accept < 0.5:
-            print(f"⚠️  WARNING: Low average acceptance probability ({avg_accept:.2f}).")
+        if min_accept < 0.5:
+            print(
+                f"⚠️  WARNING: Low acceptance probability on at least one chain "
+                f"(min={min_accept:.2f}, mean={avg_accept:.2f})."
+            )
             print("   The sampler is 'stuck' or the step size is too large.")
 
-        # Flag D: R_hat (Convergence)
+        # Flag D: R_hat / ESS (Convergence)
         rhat_data = az.rhat(self.post_sample)
-        # Compute numeric max across all variables, ignoring NaNs
-        max_rhat = np.nanmax(
-            [np.nanmax(rhat_data[var_name].values) for var_name in rhat_data.data_vars]
-        )
-        if max_rhat > 1.01:
-            # Find variables with high R_hat
-            bad_vars = []
-            for var_name in rhat_data.data_vars:
-                var_rhat = rhat_data[var_name]
-                if var_rhat.ndim == 0:  # scalar variable
-                    if float(var_rhat) > 1.01:
-                        bad_vars.append(f"{var_name} ({float(var_rhat):.4f})")
-                else:  # array variable
-                    bad_indices = np.where(var_rhat.values > 1.01)
-                    if len(bad_indices[0]) > 0:
-                        max_val = float(var_rhat.values[bad_indices].max())
-                        bad_vars.append(f"{var_name} ({max_val:.4f})")
+        ess_bulk_data = az.ess(self.post_sample, method="bulk")
+        ess_tail_data = az.ess(self.post_sample, method="tail")
 
+        def _diag_entries(diag_ds):
+            for var_name in diag_ds.data_vars:
+                da = diag_ds[var_name]
+                values = np.asarray(da.values, dtype=float)
+                if values.ndim == 0:
+                    yield (var_name, "", float(values))
+                    continue
+                dims = list(da.dims)
+                coord_values = {
+                    dim: (
+                        np.asarray(da.coords[dim].values)
+                        if dim in da.coords
+                        else None
+                    )
+                    for dim in dims
+                }
+                for index in np.ndindex(values.shape):
+                    parts = []
+                    for dim, coord_idx in zip(dims, index):
+                        coords = coord_values[dim]
+                        if coords is not None and coord_idx < len(coords):
+                            parts.append(f"{dim}={coords[coord_idx]}")
+                        else:
+                            parts.append(f"{dim}[{coord_idx}]")
+                    yield var_name, "[" + ",".join(parts) + "]", float(values[index])
+
+        rhat_map = {
+            (name, label): value
+            for name, label, value in _diag_entries(rhat_data)
+        }
+        ess_bulk_map = {
+            (name, label): value
+            for name, label, value in _diag_entries(ess_bulk_data)
+        }
+        ess_tail_map = {
+            (name, label): value
+            for name, label, value in _diag_entries(ess_tail_data)
+        }
+        entries = []
+        for (name, label), rhat_value in rhat_map.items():
+            if not np.isfinite(rhat_value):
+                continue
+            entries.append(
+                (
+                    name,
+                    label,
+                    float(rhat_value),
+                    float(ess_bulk_map.get((name, label), np.nan)),
+                    float(ess_tail_map.get((name, label), np.nan)),
+                )
+            )
+
+        per_object_names = {"t_rise_eff", "alpha_0", "log_Aprime", "C"}
+
+        def _is_per_object(name):
+            if name in per_object_names:
+                return True
+            return "obj" in self.post_sample[name].dims
+
+        hyper_entries = sorted(
+            [entry for entry in entries if not _is_per_object(entry[0])],
+            key=lambda entry: entry[2],
+            reverse=True,
+        )
+        object_entries = sorted(
+            [entry for entry in entries if _is_per_object(entry[0])],
+            key=lambda entry: entry[2],
+            reverse=True,
+        )
+
+        def _print_worst(section_entries, title, n_show=8):
+            print(f"\nWorst-converging {title} (Rhat / ESS):")
+            print(f"{'parameter':<42} {'Rhat':>8} {'ESS_bulk':>10} {'ESS_tail':>10}")
+            if not section_entries:
+                print("  (none)")
+                return
+            for name, label, rhat_value, bulk_value, tail_value in section_entries[:n_show]:
+                print(
+                    f"{name + label:<42} {rhat_value:8.4f} "
+                    f"{bulk_value:10.1f} {tail_value:10.1f}"
+                )
+
+        _print_worst(hyper_entries, "hyperparameters")
+        _print_worst(object_entries, "per-object parameters")
+
+        max_rhat = max(entry[2] for entry in entries) if entries else np.nan
+        n_bad_rhat = sum(entry[2] > 1.01 for entry in entries)
+        hyper_max = hyper_entries[0][2] if hyper_entries else np.nan
+        object_max = object_entries[0][2] if object_entries else np.nan
+        print(
+            f"\n   Max Rhat: hyperparameters={hyper_max:.4f}, "
+            f"per-object={object_max:.4f}; entries>1.01={n_bad_rhat}"
+        )
+        if n_bad_rhat > 0:
             print(f"⚠️  WARNING: High R_hat detected (max = {max_rhat:.4f}).")
-            print(f"   Variables with R_hat > 1.01: {', '.join(bad_vars)}")
+            if hyper_entries and hyper_entries[0][2] > 1.01:
+                name, label, rhat_value, _, _ = hyper_entries[0]
+                print(
+                    f"   Worst hyperparameter: {name + label} "
+                    f"(Rhat={rhat_value:.4f})"
+                )
+            if object_entries and object_entries[0][2] > 1.01:
+                name, label, rhat_value, _, _ = object_entries[0]
+                print(
+                    f"   Worst per-object parameter: {name + label} "
+                    f"(Rhat={rhat_value:.4f})"
+                )
             print(
                 "   Chains have not converged. Consider increasing num_warmup or num_samples."
             )
 
-        if ebfmi >= 0.3 and pct_at_limit <= 5:
+        healthy = (
+            total_divergences == 0
+            and pct_at_limit <= 5
+            and min_accept >= 0.5
+            and (not np.isfinite(min_ebfmi) or min_ebfmi >= 0.3)
+            and max_rhat <= 1.01
+        )
+        if healthy:
             print("✅ All NUTS diagnostics look healthy.")
 
     def sampling(
@@ -1263,9 +1608,6 @@ class SNLightCurveLib(object):
         random_seed: int = 11,
         prior_config: dict = {},
         nuts_params: dict = {},
-        debug_save: bool = False,
-        debug_dir: str = None,
-        debug_basename: str = None,
     ):
         """
         Perform MCMC sampling using NUTS algorithm.
@@ -1293,9 +1635,6 @@ class SNLightCurveLib(object):
         -------
         None
 
-        Notes
-        -----
-        If `debug_save` is True, warmup sampler properties and posterior samples are saved under `debug_dir` (defaults to a subdirectory named "debug" next to this file if not provided).
         """
         from .._utils import (
             extract_coords_dims_from_model,
@@ -1343,7 +1682,7 @@ class SNLightCurveLib(object):
             "beta": self.beta,
             "t0_err": self.t0_err
             if self.t0_err is not None
-            else jnp.zeros_like(self.phase),
+            else jnp.zeros(n_obj),
             "idx_obj": self.idx_obj,
             "idx_fcqfid": self.idx_fcqfid,
             "idx_filt": self.idx_filt,
@@ -1367,25 +1706,17 @@ class SNLightCurveLib(object):
             )
             return
 
-        # Run warmup stages
-        init_strategy_main, num_no_t0_err, rng_key = self._run_warmup(
+        # Run the SA warmup stage for hierarchical models.
+        init_strategy_main, rng_key = self._run_warmup(
             kernel,
             running_params,
             prior_config,
             num_warmup,
-            num_chains,
-            chain_method,
-            nuts_params,
             rng_key,
             model_structure,
-            debug_save,
-            debug_dir,
-            debug_basename,
         )
 
         # Run main sampling
-        effective_warmup = num_warmup - num_no_t0_err
-
         rng_key = self._run_main_sampling(
             kernel,
             running_params,
@@ -1397,7 +1728,6 @@ class SNLightCurveLib(object):
             chain_method,
             nuts_params,
             init_strategy_main,
-            effective_warmup,
             model_structure,
             rng_key,
         )
@@ -1410,7 +1740,7 @@ class SNLightCurveLib(object):
 
     @staticmethod
     def drop_nuisances(sample: xr.DataArray | None):
-        NUISANCES = ["alpha-", "theta", "chol_corr"]
+        NUISANCES = ["alpha-", "theta", "chol_corr", "z_t0"]
         if sample is not None:
             vars_to_remove = [
                 var
@@ -1419,6 +1749,236 @@ class SNLightCurveLib(object):
             ]
             sample = sample.drop_vars(vars_to_remove)
         return sample
+
+    def recover_true_t_rise(
+        self,
+        samples=None,
+        t0_err=None,
+        rng_seed=0,
+        *,
+        Theta=None,
+        Sigma=None,
+        x_k=None,
+        t_rise_eff=None,
+    ):
+        """
+        Recover posterior draws and conditional moments of the intrinsic
+        per-object rise times from the population Gaussian prior and the
+        measured (noisy) rise times.
+
+        Parameters
+        ----------
+        samples : xarray.Dataset, mapping, or sequence, optional
+            Saved posterior samples. If None, uses ``self.post_sample``. A
+            Dataset or mapping may provide ``Theta``, ``Sigma``, ``x_k``, and
+            ``t_rise_eff`` directly, or the hierarchical posterior variables
+            from which they are assembled. A sequence may provide those four
+            arrays positionally, optionally followed by ``t0_err``.
+        t0_err : array_like, shape (n_obj,), optional
+            Peak-epoch uncertainty in the same frame as ``t_rise_eff``. If
+            omitted, uses ``self.t0_err``.
+        rng_seed : int, optional
+            Seed for the conditional posterior draws.
+        Theta, Sigma, x_k, t_rise_eff : array_like, optional
+            Explicit arrays overriding values taken from ``samples``.
+            ``Theta`` and ``Sigma`` use canonical t_rise-last ordering
+            ``[alpha_0..., (alpha_1...), log_Aprime..., t_rise]``.  ``x_k``
+            contains the corresponding unit-normal copula scores for all
+            non-t_rise coordinates.
+
+        Returns
+        -------
+        t_rise_samples : jnp.ndarray, shape (S, n_obj)
+            Posterior draws of the intrinsic rise times.
+        mu_post : jnp.ndarray, shape (S, n_obj)
+            Conditional posterior means.
+        sd_post : jnp.ndarray, shape (S, n_obj)
+            Conditional posterior standard deviations.
+        """
+        source = samples if samples is not None else self.post_sample
+
+        if isinstance(source, (tuple, list)):
+            if len(source) not in (4, 5):
+                raise ValueError(
+                    "samples sequence must contain (Theta, Sigma, x_k, "
+                    "t_rise_eff), optionally followed by t0_err"
+                )
+            if Theta is None:
+                Theta = source[0]
+            if Sigma is None:
+                Sigma = source[1]
+            if x_k is None:
+                x_k = source[2]
+            if t_rise_eff is None:
+                t_rise_eff = source[3]
+            if len(source) == 5 and t0_err is None:
+                t0_err = source[4]
+            source = None
+
+        if Theta is None:
+            raw = _sample_component(source, ("Theta", "theta"))
+            if raw is not None:
+                Theta = _flatten_posterior_array(raw)
+            else:
+                mean_t = _sample_component(source, ("mean_t_rise",))
+                mean_a = _sample_component(source, ("mean_alpha_0",))
+                mean_l = _sample_component(source, ("mean_log_Aprime",))
+                if mean_t is None or mean_a is None or mean_l is None:
+                    raise ValueError(
+                        "samples must provide Theta or mean_t_rise, "
+                        "mean_alpha_0, and mean_log_Aprime"
+                    )
+                mean_t = _component_1d(mean_t)
+                mean_a = _component_2d(mean_a)
+                mean_l = _component_2d(mean_l)
+                Theta = np.concatenate(
+                    [mean_a, mean_l, mean_t[:, None]], axis=1
+                )
+        Theta = _flatten_posterior_array(Theta)
+
+        if Sigma is None:
+            raw = _sample_component(source, ("Sigma",))
+            if raw is not None:
+                Sigma = _flatten_posterior_array(raw)
+            else:
+                sig_t = _sample_component(source, ("sigma_t_rise",))
+                sig_a = _sample_component(source, ("sigma_alpha_0",))
+                sig_l = _sample_component(source, ("sigma_log_Aprime",))
+                if sig_t is None or sig_a is None or sig_l is None:
+                    raise ValueError(
+                        "samples must provide Sigma, Corr with sigma "
+                        "components, or sigma_t_rise, sigma_alpha_0, and "
+                        "sigma_log_Aprime"
+                    )
+                sig_t = _component_1d(sig_t)
+                sig_a = _component_2d(sig_a)
+                sig_l = _component_2d(sig_l)
+                sigma = np.concatenate(
+                    [sig_a, sig_l, sig_t[:, None]], axis=1
+                )
+                corr_raw = _sample_component(source, ("Corr", "corr"))
+                if corr_raw is not None:
+                    corr = _flatten_posterior_array(corr_raw)
+                    Sigma = sigma[:, :, None] * sigma[:, None, :] * corr
+                else:
+                    n_dim = sigma.shape[1]
+                    Sigma = np.zeros(
+                        (sigma.shape[0], n_dim, n_dim), dtype=float
+                    )
+                    idx = np.arange(n_dim)
+                    Sigma[:, idx, idx] = sigma**2
+        Sigma = _flatten_posterior_array(Sigma)
+
+        if x_k is None:
+            raw = _sample_component(source, ("x_k", "x"))
+            if raw is not None:
+                x_k = _flatten_posterior_array(raw)
+            else:
+                alpha = _sample_component(source, ("alpha_0",))
+                log_amp = _sample_component(source, ("log_Aprime",))
+                if alpha is None and log_amp is None:
+                    amp = _sample_component(source, ("Aprime",))
+                    if amp is not None:
+                        log_amp = np.log(_flatten_posterior_array(amp))
+                if alpha is None or log_amp is None:
+                    raise ValueError(
+                        "samples must provide x_k or alpha_0 and log_Aprime"
+                    )
+                alpha = _flatten_posterior_array(alpha)
+                log_amp = _flatten_posterior_array(log_amp)
+                mu_x = Theta[:, :-1]
+                sigma_x = np.sqrt(
+                    np.diagonal(Sigma[:, :-1, :-1], axis1=1, axis2=2)
+                )
+                n_alpha = alpha.shape[-1]
+                n_log = log_amp.shape[-1]
+                n_extra = sigma_x.shape[-1] - n_alpha - n_log
+                if n_extra < 0:
+                    raise ValueError(
+                        "Posterior dimension does not fit alpha_0/log_Aprime arrays"
+                    )
+
+                mu_alpha = mu_x[:, None, :n_alpha]
+                sigma_alpha = sigma_x[:, None, :n_alpha]
+                u_alpha = np.asarray(
+                    truncated_normal_unit_normal_from_value(
+                        alpha,
+                        loc=mu_alpha,
+                        scale=sigma_alpha,
+                        low=1.0 + EPS,
+                    )
+                )
+                parts = [u_alpha]
+                if n_extra > 0:
+                    alpha_1 = _sample_component(source, ("alpha_1",))
+                    if alpha_1 is None:
+                        raise ValueError(
+                            "samples must provide alpha_1 for curved-power-law models"
+                        )
+                    alpha_1 = _flatten_posterior_array(alpha_1)
+                    sl = slice(n_alpha, n_alpha + n_extra)
+                    parts.append(
+                        (alpha_1 - mu_x[:, None, sl])
+                        / sigma_x[:, None, sl]
+                    )
+                log_slice = slice(n_alpha + n_extra, n_alpha + n_extra + n_log)
+                parts.append(
+                    (log_amp - mu_x[:, None, log_slice])
+                    / sigma_x[:, None, log_slice]
+                )
+                x_k = np.concatenate(parts, axis=-1)
+        x_k = _flatten_posterior_array(x_k)
+
+        if t_rise_eff is None:
+            raw = _sample_component(source, ("t_rise_eff",))
+            if raw is not None:
+                t_rise_eff = _flatten_posterior_array(raw)
+            else:
+                t_fl_raw = _sample_component(source, ("t_fl",))
+                if t_fl_raw is not None:
+                    t_rise_eff = -_flatten_posterior_array(t_fl_raw)
+                else:
+                    tr = _sample_component(source, ("t_rise",))
+                    if tr is None:
+                        raise ValueError(
+                            "samples must provide t_rise_eff, t_fl, or t_rise"
+                        )
+                    t_rise_eff = _flatten_posterior_array(tr)
+        t_rise_eff = _flatten_posterior_array(t_rise_eff)
+        if t_rise_eff.ndim == 1:
+            t_rise_eff = t_rise_eff[:, None]
+        n_obj = t_rise_eff.shape[1]
+        floor_hits = np.asarray(t_rise_eff) <= EPS * 1.01
+        if np.any(floor_hits):
+            warnings.warn(
+                f"{int(np.sum(floor_hits))} post-warmup draws have "
+                f"t_rise_eff <= EPS * 1.01",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        if t0_err is None:
+            t0_err = getattr(self, "t0_err", None)
+        if t0_err is None:
+            t0_err = np.zeros(n_obj, dtype=float)
+        t0_err = np.asarray(
+            _flatten_posterior_array(t0_err), dtype=float
+        ).reshape(-1)
+        if t0_err.size == 1:
+            t0_err = np.full(n_obj, t0_err[0])
+        if t0_err.size != n_obj:
+            raise ValueError(
+                f"t0_err shape {t0_err.shape} does not match n_obj={n_obj}"
+            )
+
+        return _recover_true_t_rise_arrays(
+            Theta,
+            Sigma,
+            x_k,
+            t_rise_eff,
+            t0_err,
+            rng_seed=rng_seed,
+        )
 
     def generate_posterior_predictive(self, n_total=1000, rng_seed=None):
         """
@@ -1455,6 +2015,11 @@ class SNLightCurveLib(object):
         -----
         - For hierarchical (independent): draws from MVN with diagonal covariance
         - For hierarchical_mvn: draws from full MVN using the posterior covariance
+        - The returned ``t_rise`` draws are intrinsic population rise times.
+          For predictions of observed light curves relative to the SALT2 peak
+          time, use ``t_rise_eff`` from ``post_sample``; physical parameter
+          summaries should use the recovered intrinsic values from
+          :meth:`recover_true_t_rise`.
         """
         if self.post_sample is None:
             raise ValueError("No posterior samples found. Run sampling() first.")
@@ -1501,64 +2066,72 @@ class SNLightCurveLib(object):
 
         rng = np.random.default_rng(rng_seed)
         d = 1 + n_filt
-        mu = np.concatenate(
-            [mean_t_rise[..., None], mean_alpha_0], axis=-1
-        )  # (chain, draw, d)
-        sigma = np.concatenate(
-            [sigma_t_rise[..., None], sigma_alpha_0], axis=-1
-        )  # (chain, draw, d)
+        sub_idx = list(range(n_filt)) + [-1]
 
-        # Build covariance (chain, draw, d, d)
+        # Build the latent correlation matrix for [alpha_0..., t_rise].
         if correlation_structure == "independent":
-            cov = np.zeros((n_chain, n_draw, d, d))
-            cov[:, :, range(d), range(d)] = sigma**2
-
-        else:  # mvn
-            if "Sigma" in self.post_sample:
-                raw = self.post_sample["Sigma"].values
-                cov = raw[:, :, :d, :d]
-
-            elif "Corr" in self.post_sample:
-                raw = self.post_sample["Corr"].values
-                corr = raw[:, :, :d, :d]
-                cov = sigma[:, :, None, :] * sigma[:, :, :, None] * corr
-
-            else:
-                corr = np.broadcast_to(np.eye(d), (n_chain, n_draw, d, d)).copy()
-                for j in range(n_filt):
-                    key = f"corr_t_rise_alpha_flt{j + 1}"
+            corr = np.broadcast_to(
+                np.eye(d), (n_chain, n_draw, d, d)
+            ).copy()
+        elif "Corr" in self.post_sample:
+            raw = self.post_sample["Corr"].values
+            corr = raw[:, :, sub_idx][:, :, :, sub_idx]
+        elif "Sigma" in self.post_sample:
+            raw = self.post_sample["Sigma"].values
+            cov_sub = raw[:, :, sub_idx][:, :, :, sub_idx]
+            scales = np.concatenate(
+                [sigma_alpha_0, sigma_t_rise[..., None]], axis=-1
+            )
+            corr = cov_sub / (
+                scales[..., :, None] * scales[..., None, :]
+            )
+        else:
+            corr = np.broadcast_to(
+                np.eye(d), (n_chain, n_draw, d, d)
+            ).copy()
+            for j in range(n_filt):
+                key = f"corr_t_rise_alpha_flt{j + 1}"
+                if key in self.post_sample:
+                    v = self.post_sample[key].values
+                    corr[:, :, -1, j] = v
+                    corr[:, :, j, -1] = v
+            for i in range(n_filt):
+                for j in range(i + 1, n_filt):
+                    key = f"corr_alpha_flt{i + 1}_flt{j + 1}"
                     if key in self.post_sample:
                         v = self.post_sample[key].values
-                        corr[:, :, 0, j + 1] = v
-                        corr[:, :, j + 1, 0] = v
-                for i in range(n_filt):
-                    for j in range(i + 1, n_filt):
-                        key = f"corr_alpha_flt{i + 1}_flt{j + 1}"
-                        if key in self.post_sample:
-                            v = self.post_sample[key].values
-                            corr[:, :, i + 1, j + 1] = v
-                            corr[:, :, j + 1, i + 1] = v
-                cov = sigma[:, :, None, :] * sigma[:, :, :, None] * corr
+                        corr[:, :, i, j] = v
+                        corr[:, :, j, i] = v
 
-            # Flatten chain × draw → (n_post, d) and (n_post, d, d)
-            n_post = n_chain * n_draw
-            mu_flat = mu.reshape(n_post, d)
-            cov_flat = cov.reshape(n_post, d, d)
+        # Flatten chain × draw → (n_post, d) and (n_post, d, d)
+        n_post = n_chain * n_draw
+        mean_alpha_flat = mean_alpha_0.reshape(n_post, n_filt)
+        sigma_alpha_flat = sigma_alpha_0.reshape(n_post, n_filt)
+        mean_t_flat = mean_t_rise.reshape(n_post)
+        sigma_t_flat = sigma_t_rise.reshape(n_post)
+        corr_flat = corr.reshape(n_post, d, d)
 
-            # Randomly select n_total draws
-            idx = rng.choice(n_post, size=n_total, replace=n_total > n_post)
+        # Randomly select n_total draws
+        idx = rng.choice(n_post, size=n_total, replace=n_total > n_post)
+        corr_sel = corr_flat[idx]
+        corr_sel = corr_sel + 1e-8 * np.eye(d)
+        L = np.linalg.cholesky(corr_sel)
+        z = rng.normal(size=(n_total, d))
+        u = np.einsum("ni,nij->nj", z, L.transpose(0, 2, 1))
 
-            mu_sel = mu_flat[idx]  # (n_total, d)
-            cov_sel = cov_flat[idx]  # (n_total, d, d)
-
-            # Batch Cholesky with small jitter
-            cov_sel = cov_sel + 1e-8 * np.eye(d)
-            L = np.linalg.cholesky(cov_sel)
-            z = rng.normal(size=(n_total, d))
-            theta = mu_sel + np.einsum("ni,nij->nj", z, L.transpose(0, 2, 1))
-
-            t_rise_pp = theta[:, 0]
-            alpha_0_pp = theta[:, 1:]
+        alpha_0_pp = np.asarray(
+            truncated_normal_icdf_from_unit_normal(
+                u[:, :n_filt],
+                loc=mean_alpha_flat[idx],
+                scale=sigma_alpha_flat[idx],
+                low=1.0 + EPS,
+            )
+        )
+        t_rise_pp = np.clip(
+            mean_t_flat[idx] + sigma_t_flat[idx] * u[:, -1],
+            EPS,
+            None,
+        )
 
         # Package as xarray Dataset
         coords = {"sample": np.arange(n_total)}

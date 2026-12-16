@@ -45,7 +45,7 @@ def _validate_population_priors(pop: dict):
     """Validate the structure of a ``population_priors`` dictionary."""
 
     n_total = 0
-    param_keys = ["t_rise", "alpha_0", "log_Aprime"]
+    param_keys = ["alpha_0", "log_Aprime", "t_rise"]
     per_filter_lengths = []
 
     for key in param_keys:
@@ -101,7 +101,7 @@ def _validate_population_priors(pop: dict):
                 f"{corr_arr.shape[1]}) does not match the total number of "
                 f"parameter elements ({n_total}). "
                 f"Parameters contribute in order: "
-                f"[t_rise, alpha_0 (per filter), log_Aprime (per filter)]."
+                f"[alpha_0 (per filter), log_Aprime (per filter), t_rise]."
             )
 
 
@@ -111,7 +111,7 @@ def _print_population_priors(pop: dict, source: str):
     print(f"  Population prior config: {source}")
     print(f"{'=' * 60}")
 
-    for key in ["t_rise", "alpha_0", "log_Aprime"]:
+    for key in ["alpha_0", "log_Aprime", "t_rise"]:
         spec = pop.get(key)
         if spec is not None:
             mean_raw = spec["mean"]

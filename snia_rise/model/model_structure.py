@@ -8,6 +8,7 @@ from numpyro import distributions as dist
 
 from ..constants import EPS, T_PIVOT
 from .priors import (
+    truncated_normal_icdf_from_unit_normal,
     build_population_informed_params,
     sample_alpha_0,
     sample_alpha_1,
@@ -117,8 +118,8 @@ def hierarchical_model(
     This function encompasses three model variants controlled by the
     `correlation_structure` parameter:
 
-    1."mvn" (default): Full multivariate normal with correlations
-       [t_rise_j, alpha_j_g, alpha_j_r, ...] ~ MVN(mu, Sigma)
+    1."mvn" (default): Multivariate Gaussian copula with canonical
+       t_rise-last ordering [alpha_0..., log_Aprime..., t_rise] ~ MVN(mu, Sigma)
 
     2."independent": Independent hierarchical priors (diagonal covariance)
        t_rise_j ~ Normal(mean_t_rise, sigma_t_rise)
@@ -145,7 +146,8 @@ def hierarchical_model(
         Uncertainty scale factor for each observation. If None, defaults to 1.0.
         If sample_beta=True in prior_config, this parameter is ignored and beta is sampled.
     t0_err : list
-        Uncertainties on t0 (0 for mocked data)
+        Per-object uncertainties on t0 in rest-frame days (the same frame as
+        ``t`` and ``t_rise``; 0 for mocked data).
     idx_obj : list
         Object index for each observation
     idx_fcqfid : list
@@ -178,6 +180,11 @@ def hierarchical_model(
         n_filt = len(np.unique(idx_filt))
     n_obj = len(np.unique(idx_obj))
 
+    # t0_err is in rest-frame days (same frame as t/t_rise); the observer-frame
+    # to rest-frame conversion is applied when light curves are constructed.
+    if t0_err is None:
+        t0_err = jnp.zeros(n_obj)
+
     # Observation-level parameters (n_fcqfid,)
     base = sample_base(n_fcqfid)
 
@@ -194,15 +201,16 @@ def hierarchical_model(
     # t_rise:   shape (n_obj,)
     # amp:      shape (n_obj, n_filt)
     # alpha_0:  shape (n_obj, n_filt)
-    t_rise, amp_prime, alpha_0 = sample_hierarchical_params(
+    t_rise_eff, amp_prime, alpha_0 = sample_hierarchical_params(
         n_obj,
         n_filt,
         correlation_structure=correlation_structure,
         prior_config=prior_config,
+        t0_err=t0_err,
     )
 
     # t_fl: shape (n_obj,)
-    t_fl = sample_t_fl(n_obj, t_rise, t0_err)
+    t_fl = sample_t_fl(n_obj, t_rise_eff, t0_err)
 
     # Non-hierarchical parameters
     # alpha_1, amp: shape (n_obj, n_filt)
@@ -220,7 +228,6 @@ def hierarchical_model(
     amp_prime_obs = amp_prime[idx_obj, idx_filt]
     alpha_0_obs = alpha_0[idx_obj, idx_filt]
     alpha_1_obs = alpha_1[idx_obj, idx_filt]
-    t0_err_obs = t0_err[idx_obj]
 
     # Apply beta scaling
     if sample_beta_flag:
@@ -228,10 +235,6 @@ def hierarchical_model(
     else:
         beta_obs = beta_obs_provided
     flux_err_obs = flux_err * beta_obs
-
-    # Add extra uncertainty component from t0_err via error propagation
-    df_dtfl = df_t_dt_fl(t, t_fl_obs, base_obs, amp_prime_obs, alpha_0_obs, alpha_1_obs)
-    flux_err_obs = jnp.sqrt(flux_err_obs**2 + (df_dtfl * t0_err_obs) ** 2)
 
     # Likelihood
     with numpyro.plate("data", len(t)):
@@ -273,6 +276,11 @@ def unpooled_model(
     else:
         n_filt = len(np.unique(idx_filt))
     n_obj = len(np.unique(idx_obj))
+
+    if t0_err is None:
+        t0_err = jnp.zeros(n_obj)
+    else:
+        t0_err = jnp.asarray(t0_err, dtype=float)
 
     # base, beta: shape (n_fcqfid,)
     base = sample_base(n_fcqfid)
@@ -360,12 +368,22 @@ def unpooled_model(
             )
         z = theta_raw @ L_corr.T
 
-        # Apply per-dimension transforms
+        # Apply per-dimension transforms.  Canonical copula ordering is
+        # [alpha_0..., log_Aprime..., t_rise] (t_rise last).
         theta = jnp.zeros_like(z)
         for i, spec in enumerate(specs):
             if spec["type"] == "normal":
                 theta = theta.at[..., i].set(
                     spec["mean"] + spec["sigma"] * z[..., i]
+                )
+            elif spec["type"] == "truncated_normal":
+                theta = theta.at[..., i].set(
+                    truncated_normal_icdf_from_unit_normal(
+                        z[..., i],
+                        loc=spec["mean"],
+                        scale=spec["sigma"],
+                        low=spec["low"],
+                    )
                 )
             else:
                 u = ndtr(z[..., i])
@@ -374,17 +392,15 @@ def unpooled_model(
                 )
 
         t_rise = numpyro.deterministic(
-            "t_rise", jnp.clip(theta[..., 0], EPS, None)
+            "t_rise", jnp.clip(theta[..., -1], EPS, None)
         )
-
-        alpha_0_slice = theta[..., 1 : 1 + n_filt]
-        log_Ap_slice = theta[..., 1 + n_filt :]
+        alpha_0_slice = theta[..., :n_filt]
+        log_Ap_slice = theta[..., n_filt:-1]
 
         with numpyro.plate("obj", n_obj, dim=-2):
             with numpyro.plate("filt", n_filt, dim=-1):
                 alpha_0 = numpyro.deterministic(
-                    "alpha_0",
-                    jnp.clip(alpha_0_slice, 1 + EPS, None),
+                    "alpha_0", jnp.clip(alpha_0_slice, 1 + EPS, None)
                 )
                 log_amp = numpyro.deterministic(
                     "log_Aprime",
@@ -444,8 +460,15 @@ def unpooled_model(
                 alpha_0 = sample_alpha_0(prior_config=prior_config)
                 amp_prime = sample_amp_prime()
 
+    # Peak-epoch uncertainty enters as an additive offset in rise time.
+    with numpyro.plate("obj", n_obj):
+        z_t0 = numpyro.sample("z_t0", dist.Normal(0, 1))
+        t_rise_eff = numpyro.deterministic(
+            "t_rise_eff", t_rise + t0_err * z_t0
+        )
+
     # t_fl: shape (n_obj,)
-    t_fl = sample_t_fl(n_obj, t_rise, t0_err)
+    t_fl = sample_t_fl(n_obj, t_rise_eff, t0_err)
 
     # shape: (n_obs,)
     t_fl_obs = t_fl[idx_obj]
@@ -453,7 +476,6 @@ def unpooled_model(
     amp_prime_obs = amp_prime[idx_obj, idx_filt]
     alpha_0_obs = alpha_0[idx_obj, idx_filt]
     alpha_1_obs = alpha_1[idx_obj, idx_filt]
-    t0_err_obs = t0_err[idx_obj]
 
     # Apply beta scaling
     if sample_beta_flag:
@@ -461,10 +483,6 @@ def unpooled_model(
     else:
         beta_obs = beta_obs_provided
     flux_err_obs = flux_err * beta_obs
-
-    # Add extra uncertainty component from t0_err via error propagation
-    df_dtfl = df_t_dt_fl(t, t_fl_obs, base_obs, amp_prime_obs, alpha_0_obs, alpha_1_obs)
-    flux_err_obs = jnp.sqrt(flux_err_obs**2 + (df_dtfl * t0_err_obs) ** 2)
 
     # Likelihood
     with numpyro.plate("data", len(t)):
@@ -503,6 +521,11 @@ def pooled_model(
     else:
         n_filt = len(np.unique(idx_filt))
 
+    if t0_err is None:
+        t0_err = jnp.zeros(n_obj)
+    else:
+        t0_err = jnp.asarray(t0_err, dtype=float)
+
     # base, beta: shape (n_fcqfid,)
     base = sample_base(n_fcqfid)
 
@@ -519,8 +542,15 @@ def pooled_model(
     with numpyro.plate("obj", n_obj):
         t_rise = sample_t_rise(prior_config)
 
+    # Peak-epoch uncertainty enters as an additive offset in rise time.
+    with numpyro.plate("obj", n_obj):
+        z_t0 = numpyro.sample("z_t0", dist.Normal(0, 1))
+        t_rise_eff = numpyro.deterministic(
+            "t_rise_eff", t_rise + t0_err * z_t0
+        )
+
     # t_fl: shape (n_obj,)
-    t_fl = sample_t_fl(n_obj, t_rise, t0_err)
+    t_fl = sample_t_fl(n_obj, t_rise_eff, t0_err)
 
     # alpha_1: shape (n_filt,)
     rise_model = prior_config.get("rise_model", "power_law")
@@ -544,7 +574,6 @@ def pooled_model(
     amp_prime_obs = amp_prime[idx_obj, idx_filt]
     alpha_0_obs = alpha_0[idx_filt]
     alpha_1_obs = alpha_1[idx_filt]
-    t0_err_obs = t0_err[idx_obj]
 
     # Apply beta scaling
     if sample_beta_flag:
@@ -552,10 +581,6 @@ def pooled_model(
     else:
         beta_obs = beta_obs_provided
     flux_err_obs = flux_err * beta_obs
-
-    # Add extra uncertainty component from t0_err via error propagation
-    df_dtfl = df_t_dt_fl(t, t_fl_obs, base_obs, amp_prime_obs, alpha_0_obs, alpha_1_obs)
-    flux_err_obs = jnp.sqrt(flux_err_obs**2 + (df_dtfl * t0_err_obs) ** 2)
 
     # Likelihood
     with numpyro.plate("data", len(t)):

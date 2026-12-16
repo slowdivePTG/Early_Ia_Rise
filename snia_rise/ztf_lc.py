@@ -440,7 +440,9 @@ class ZTFIaEarlyLate(SNLightCurve):
             phase, flux, flux_err, fcqfid, filt, t_g_early, t_r_early
         )
 
-        super().__init__(lc_early=lc_early, lc_peak=lc_peak, ztfid=ztfid, t0_err=t0_err)
+        super().__init__(
+            lc_early=lc_early, lc_peak=lc_peak, ztfid=ztfid, t0_err=t0_err, z=z
+        )
 
 
 class ZTFIaDR2(SNLightCurve):
@@ -570,7 +572,9 @@ class ZTFIaDR2(SNLightCurve):
             phase, flux, flux_err, fcqfid, filt, t_g_early, t_r_early, beta=beta
         )
 
-        super().__init__(lc_early=lc_early, lc_peak=lc_peak, ztfid=ztfid, t0_err=t0_err)
+        super().__init__(
+            lc_early=lc_early, lc_peak=lc_peak, ztfid=ztfid, t0_err=t0_err, z=z
+        )
 
 
 class ZTFIaEDR(SNLightCurve):
@@ -659,7 +663,9 @@ class ZTFIaEDR(SNLightCurve):
             phase, flux, flux_err, fcqfid, filt, t_g_early, t_r_early
         )
 
-        super().__init__(lc_early=lc_early, lc_peak=lc_peak, ztfid=ztfid, t0_err=t0_unc)
+        super().__init__(
+            lc_early=lc_early, lc_peak=lc_peak, ztfid=ztfid, t0_err=t0_unc, z=z
+        )
 
 
 @dataclass
@@ -743,6 +749,7 @@ class ZTFLib(SNLightCurveLib):
         lc_peak_lib = []
 
         t0_err_lib = []
+        z_lib = []
 
         ztfid_lib_processed = []
 
@@ -773,7 +780,8 @@ class ZTFLib(SNLightCurveLib):
 
             lc_early_lib.append(ztf_sn.lc_early)
             lc_peak_lib.append(ztf_sn.lc_peak)
-            t0_err_lib.append(ztf_sn.t0_err)
+            t0_err_lib.append(ztf_sn.t0_err_obs)
+            z_lib.append(ztf_sn.z)
 
         post_sample_dir = Path(
             f"./data/ztf_snia_{config.source.lower()}/results/frac{int(early_threshold * 100)}_{rise_model}"
@@ -797,6 +805,7 @@ class ZTFLib(SNLightCurveLib):
             ztfid_lib=ztfid_lib_processed,
             t0_err=None if config.no_t0_err else t0_err_lib,
             sampling_model=sampling_model,
+            z=z_lib,
             **kwargs,
         )
         if post_sample is not None:

@@ -227,18 +227,18 @@ class RedbackLightCurveLib(SNLightCurveLib):
                 sigma_t_rise=1.5,
             )
 
-            # Support independent or correlated sampling for (t_rise, alpha_0, log_Aprime)
-            # Correlated sampling is enabled when sampling_mode == "correlated"
-            # Fixed correlation matrix (order: [t_rise, alpha_0, log_Aprime]):
-            # corr(t_rise, alpha_0) = +0.3, corr(t_rise, log_Aprime) = -0.3, corr(alpha_0, log_Aprime) = 0.0
+            # Support independent or correlated sampling.  Use canonical
+            # t_rise-last ordering: [alpha_0, log_Aprime, t_rise].
+            # corr(alpha_0, t_rise) = +0.3, corr(log_Aprime, t_rise) = -0.3,
+            # corr(alpha_0, log_Aprime) = 0.0.
             corr_matrix = (
                 None
                 if param_dependence == "independent"
                 else np.array(
                     [
-                        [1.0, 0.3, -0.3],
-                        [0.3, 1.0, 0.0],
-                        [-0.3, 0.0, 1.0],
+                        [1.0, 0.0, 0.3],
+                        [0.0, 1.0, -0.3],
+                        [0.3, -0.3, 1.0],
                     ]
                 )
             )
@@ -275,7 +275,7 @@ class RedbackLightCurveLib(SNLightCurveLib):
                 corr_matrix = np.asarray(corr_matrix, dtype=float)
                 if corr_matrix.shape not in [(2, 2), (3, 3)]:
                     raise ValueError(
-                        "corr_matrix must be 2x2 ([t_rise, alpha_0]) or 3x3 ([t_rise, alpha_0, log_Aprime])."
+                        "corr_matrix must be 2x2 ([alpha_0, t_rise]) or 3x3 ([alpha_0, log_Aprime, t_rise])."
                     )
 
                 # Means
@@ -289,11 +289,15 @@ class RedbackLightCurveLib(SNLightCurveLib):
                 sig_log_Aprime = 0.2
 
                 if corr_matrix.shape == (2, 2):
-                    mean_vec = np.array([mean_t, mean_alpha])
-                    scale_vec = np.array([sig_t, sig_alpha])
+                    mean_vec = np.array([mean_alpha, mean_t])
+                    scale_vec = np.array([sig_alpha, sig_t])
                 else:
-                    mean_vec = np.array([mean_t, mean_alpha, mean_log_Aprime])
-                    scale_vec = np.array([sig_t, sig_alpha, sig_log_Aprime])
+                    mean_vec = np.array(
+                        [mean_alpha, mean_log_Aprime, mean_t]
+                    )
+                    scale_vec = np.array(
+                        [sig_alpha, sig_log_Aprime, sig_t]
+                    )
 
                 # Convert correlation to covariance: Sigma = D * R * D, where D = diag(sigmas)
                 sigmas = np.diag(scale_vec)
@@ -304,17 +308,18 @@ class RedbackLightCurveLib(SNLightCurveLib):
                     mean=mean_vec, cov=cov, size=num_tot
                 )
 
-                # Assign sampled values
-                params_sim["t_rise"] = samples[:, 0]
-                params_sim["alpha_0"] = samples[:, 1]
+                # Assign sampled values (canonical t_rise-last ordering).
+                params_sim["alpha_0"] = samples[:, 0]
                 params_sim["peak_luminosity"] = np.full(num_tot, PEAK_LUMINOSITY)
 
                 if corr_matrix.shape == (3, 3):
-                    log_Aprime_vals = samples[:, 2]
+                    log_Aprime_vals = samples[:, 1]
+                    params_sim["t_rise"] = samples[:, 2]
                 else:
                     log_Aprime_vals = np.random.normal(
                         mean_log_Aprime, sig_log_Aprime, num_tot
                     )
+                    params_sim["t_rise"] = samples[:, 1]
 
                 # Aprime only used for pure power-law model; set NaN otherwise for compatibility
                 if model == "power_law":

@@ -130,7 +130,7 @@ def show_kde_posterior(
         return
 
     bw_adjust = kwargs.pop("bw_adjust", 1)
-    params = dict(fill=True, alpha=0.25, lw=2)
+    params = dict(fill=True, alpha=0.25, linewidths=2)
     params.update(**kwargs)
 
     sns.kdeplot(x=param_1d, ax=ax, bw_adjust=bw_adjust, **params)

@@ -169,6 +169,7 @@ data/
 simulated/
 playground/
 individual_sne_fit/*/
+diagnostics*/
 
 # Figures (temporarily)
 figures/
