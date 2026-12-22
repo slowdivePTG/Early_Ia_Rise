@@ -1,3 +1,9 @@
+"""Hierarchical Bayesian broken-linear fits for the x1 relations.
+
+The joint models share one free breakpoint across outcomes.  The
+single-outcome models provide independent fitted relations.
+"""
+
 import os
 
 # Tell JAX to treat your CPU as 4 separate devices for parallel chains.
@@ -48,18 +54,24 @@ def hierarchical_linear_model(x_mean, x_err, y_mean, y_err):
 
     # --- Population Priors for Latent X ---
     # This regularizes the true X values based on the overall data distribution
-    mu_x_pop = numpyro.sample(
-        "mu_x_pop", dist.Normal(jnp.mean(x_mean), jnp.std(x_mean))
-    )
-    sig_x_pop = numpyro.sample("sig_x_pop", dist.HalfNormal(jnp.std(x_mean)))
+    # mu_x_pop = numpyro.sample(
+    #     "mu_x_pop", dist.Normal(jnp.mean(x_mean), jnp.std(x_mean))
+    # )
+    # sig_x_pop = numpyro.sample("sig_x_pop", dist.HalfNormal(jnp.std(x_mean)))
 
     # Latent true X values for each object
     x_true = numpyro.sample(
-        "x_true", dist.Normal(mu_x_pop, sig_x_pop), sample_shape=(N,)
+        # "x_true", dist.Normal(mu_x_pop, sig_x_pop), sample_shape=(N,)
+        "x_true", dist.Uniform(-3, 3), sample_shape=(N,)
     )
 
     # --- Physical Model Parameters (User Priors) ---
-    beta0 = numpyro.sample("beta0", dist.Uniform(15, 25))
+    beta0 = numpyro.sample(
+        "beta0",
+        dist.Uniform(
+            y_mean.min() - 5 * y_err.max(), y_mean.max() + 5 * y_err.max()
+        ),
+    )
     beta1 = numpyro.sample("beta1", dist.Uniform(-5, 5))
     sigma = numpyro.sample("sigma", dist.HalfNormal(1))
 
@@ -70,7 +82,6 @@ def hierarchical_linear_model(x_mean, x_err, y_mean, y_err):
     nu = numpyro.sample("nu", dist.Gamma(2.0, 0.1))
     # Latent true Y values with robust Student-T and broken intrinsic scatter
     y_true = numpyro.sample("y_true", dist.StudentT(df=nu, loc=mu_y, scale=sigma))
-
     # y_true = numpyro.sample("y_true", dist.Normal(loc=mu_y, scale=sigma))
 
     # --- Measurement Error Model (Likelihood) ---
@@ -79,17 +90,18 @@ def hierarchical_linear_model(x_mean, x_err, y_mean, y_err):
 
 
 def hierarchical_broken_linear_model(
-    x_mean, x_err, y_mean, y_err, xb_mu=None, xb_sigma=None, xb_min=0, xb_max=1
+    x_mean, x_err, y_mean, y_err, xb_mu=None, xb_sigma=None, xb_min=-1, xb_max=1
 ):
     N = len(x_mean)
 
     # --- Population Priors for Latent X ---
-    mu_x_pop = numpyro.sample(
-        "mu_x_pop", dist.Normal(jnp.mean(x_mean), jnp.std(x_mean))
-    )
-    sig_x_pop = numpyro.sample("sig_x_pop", dist.HalfNormal(jnp.std(x_mean)))
+    # mu_x_pop = numpyro.sample(
+    #     "mu_x_pop", dist.Normal(jnp.mean(x_mean), jnp.std(x_mean))
+    # )
+    # sig_x_pop = numpyro.sample("sig_x_pop", dist.HalfNormal(jnp.std(x_mean)))
     x_true = numpyro.sample(
-        "x_true", dist.Normal(mu_x_pop, sig_x_pop), sample_shape=(N,)
+        # "x_true", dist.Normal(mu_x_pop, sig_x_pop), sample_shape=(N,)
+        "x_true", dist.Uniform(-3, 3), sample_shape=(N,)
     )
 
     # --- Physical Model Parameters (Mean Relation) ---
@@ -116,7 +128,6 @@ def hierarchical_broken_linear_model(
     nu = numpyro.sample("nu", dist.Gamma(2.0, 0.1))
     # Latent true Y values with robust Student-T and broken intrinsic scatter
     y_true = numpyro.sample("y_true", dist.StudentT(df=nu, loc=mu_y, scale=sigma))
-
     # y_true = numpyro.sample("y_true", dist.Normal(loc=mu_y, scale=sigma))
 
     # --- Measurement Error Model (Likelihood) ---
@@ -195,6 +206,205 @@ def get_chains(
         )
     else:
         idata_brok = None
+
+    return idata_lin, idata_brok
+
+
+OUTCOME_NAMES = ("alpha_r", "alpha_g_r", "t_rise")
+
+
+def hierarchical_joint_linear_model(x_mean, x_err, y_mean, y_err):
+    """Linear model for three outcomes sharing the latent x1 values."""
+
+    n_object = len(x_mean)
+    n_outcome = y_mean.shape[0]
+    mu_x_pop = numpyro.sample(
+        "mu_x_pop", dist.Normal(jnp.mean(x_mean), jnp.std(x_mean))
+    )
+    sig_x_pop = numpyro.sample("sig_x_pop", dist.HalfNormal(jnp.std(x_mean)))
+    x_true = numpyro.sample(
+        "x_true", dist.Normal(mu_x_pop, sig_x_pop), sample_shape=(n_object,)
+    )
+
+    beta0_lo = y_mean.min(axis=1) - 5.0 * y_err.max(axis=1)
+    beta0_hi = y_mean.max(axis=1) + 5.0 * y_err.max(axis=1)
+    with numpyro.plate("outcome", n_outcome):
+        beta0 = numpyro.sample("beta0", dist.Uniform(beta0_lo, beta0_hi))
+        beta1 = numpyro.sample("beta1", dist.Uniform(-5.0, 5.0))
+        sigma = numpyro.sample("sigma", dist.HalfNormal(1.0))
+        nu = numpyro.sample("nu", dist.Gamma(2.0, 0.1))
+
+    mu_y = beta0[:, None] + beta1[:, None] * x_true[None, :]
+    y_true = numpyro.sample(
+        "y_true",
+        dist.StudentT(
+            df=nu[:, None], loc=mu_y, scale=sigma[:, None]
+        ),
+    )
+
+    numpyro.sample("obs_x", dist.Normal(x_true, x_err), obs=x_mean)
+    numpyro.sample("obs_y", dist.Normal(y_true, y_err), obs=y_mean)
+
+
+def hierarchical_joint_broken_linear_model(
+    x_mean,
+    x_err,
+    y_mean,
+    y_err,
+    xb_mu=None,
+    xb_sigma=None,
+    xb_min=0,
+    xb_max=1,
+):
+    """Broken-linear outcomes constrained to one shared breakpoint."""
+
+    n_object = len(x_mean)
+    n_outcome = y_mean.shape[0]
+    mu_x_pop = numpyro.sample(
+        "mu_x_pop", dist.Normal(jnp.mean(x_mean), jnp.std(x_mean))
+    )
+    sig_x_pop = numpyro.sample("sig_x_pop", dist.HalfNormal(jnp.std(x_mean)))
+    x_true = numpyro.sample(
+        "x_true", dist.Normal(mu_x_pop, sig_x_pop), sample_shape=(n_object,)
+    )
+
+    if xb_mu is None or xb_sigma is None:
+        xb = numpyro.sample("xb", dist.Uniform(xb_min, xb_max))
+    else:
+        xb = numpyro.sample(
+            "xb",
+            dist.TruncatedNormal(
+                xb_mu, xb_sigma, low=xb_min, high=xb_max
+            ),
+        )
+
+    beta0_lo = y_mean.min(axis=1) - 5.0 * y_err.max(axis=1)
+    beta0_hi = y_mean.max(axis=1) + 5.0 * y_err.max(axis=1)
+    with numpyro.plate("outcome", n_outcome):
+        beta0 = numpyro.sample("beta0", dist.Uniform(beta0_lo, beta0_hi))
+        beta1 = numpyro.sample("beta1", dist.Uniform(-5.0, 5.0))
+        beta2 = numpyro.sample("beta2", dist.Uniform(-5.0, 5.0))
+        sigma = numpyro.sample("sigma", dist.HalfNormal(1.0))
+        nu = numpyro.sample("nu", dist.Gamma(2.0, 0.1))
+
+    left = beta0[:, None] + beta1[:, None] * x_true[None, :]
+    right = (
+        beta0[:, None]
+        + beta1[:, None] * xb
+        + beta2[:, None] * (x_true[None, :] - xb)
+    )
+    mu_y = jnp.where(x_true[None, :] < xb, left, right)
+    y_true = numpyro.sample(
+        "y_true",
+        dist.StudentT(
+            df=nu[:, None], loc=mu_y, scale=sigma[:, None]
+        ),
+    )
+
+    numpyro.sample("obs_x", dist.Normal(x_true, x_err), obs=x_mean)
+    numpyro.sample("obs_y", dist.Normal(y_true, y_err), obs=y_mean)
+
+
+def _add_outcome_labels(idata, outcome_names=OUTCOME_NAMES):
+    if "outcome" in idata.posterior.dims:
+        idata = idata.assign_coords(outcome=list(outcome_names))
+    return idata
+
+
+def get_joint_chains(
+    y_mean,
+    y_err,
+    x_mean,
+    x_err,
+    models=("lin", "brok"),
+    seed=0,
+    num_warmup=2000,
+    num_samples=2000,
+    outcome_names=None,
+    xb_mu=None,
+    xb_sigma=None,
+    xb_min=0,
+    xb_max=1,
+):
+    """Fit multi-outcome models with a shared latent x1 and breakpoint."""
+
+    from numpyro.infer import init_to_median
+
+    y_mean = np.asarray(y_mean, dtype=float)
+    y_err = np.asarray(y_err, dtype=float)
+    x_mean = np.asarray(x_mean, dtype=float)
+    x_err = np.asarray(x_err, dtype=float)
+    if y_mean.ndim != 2 or y_mean.shape != y_err.shape:
+        raise ValueError("y_mean and y_err must have the same (outcome, object) shape")
+    if y_mean.shape[1] != x_mean.size or y_err.shape[1] != x_mean.size:
+        raise ValueError("y_mean/y_err must have shape (n_outcome, n_object)")
+    n_outcome = y_mean.shape[0]
+    if outcome_names is None:
+        if n_outcome != len(OUTCOME_NAMES):
+            raise ValueError(
+                "outcome_names is required when the number of outcomes is not "
+                f"{len(OUTCOME_NAMES)}"
+            )
+        outcome_names = OUTCOME_NAMES
+    outcome_names = tuple(outcome_names)
+    if len(outcome_names) != n_outcome:
+        raise ValueError("outcome_names must match the number of outcome rows")
+
+    idata_lin = None
+    idata_brok = None
+    if "lin" in models:
+        print("Fitting joint hierarchical linear model...", flush=True)
+        mcmc_lin = MCMC(
+            NUTS(hierarchical_joint_linear_model, init_strategy=init_to_median),
+            num_warmup=num_warmup,
+            num_samples=num_samples,
+            num_chains=4,
+            thinning=2,
+            chain_method="parallel",
+            progress_bar=False,
+        )
+        mcmc_lin.run(
+            jax.random.PRNGKey(seed),
+            x_mean=x_mean,
+            x_err=x_err,
+            y_mean=y_mean,
+            y_err=y_err,
+        )
+        idata_lin = _add_outcome_labels(
+            az.from_numpyro(mcmc_lin), outcome_names
+        )
+
+    if "brok" in models:
+        print("Fitting joint hierarchical broken-linear model...", flush=True)
+        mcmc_brok = MCMC(
+            NUTS(
+                hierarchical_joint_broken_linear_model,
+                init_strategy=init_to_median,
+            ),
+            num_warmup=num_warmup,
+            num_samples=num_samples,
+            num_chains=4,
+            thinning=2,
+            chain_method="parallel",
+            progress_bar=False,
+        )
+        mcmc_brok.run(
+            jax.random.PRNGKey(seed + 1),
+            x_mean=x_mean,
+            x_err=x_err,
+            y_mean=y_mean,
+            y_err=y_err,
+            xb_mu=xb_mu,
+            xb_sigma=xb_sigma,
+            xb_min=xb_min,
+            xb_max=xb_max,
+        )
+        idata_brok = _add_outcome_labels(
+            az.from_numpyro(mcmc_brok), outcome_names
+        )
+        idata_brok.posterior["beta1_2"] = (
+            idata_brok.posterior["beta1"] - idata_brok.posterior["beta2"]
+        )
 
     return idata_lin, idata_brok
 

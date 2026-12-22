@@ -10,11 +10,14 @@ from astropy.table import Table
 from snia_rise.cli.fit_single import build_parser
 from snia_rise.fitting import save_single_fit_result, summarize_posterior
 from snia_rise.io import LightCurveRecord, read_light_curve_bundle, write_light_curve_bundle
+from snia_rise.model.lightcurve import SNLightCurveLib
 from snia_rise.prior_registry import (
+    build_population_prior_config,
     list_builtin_priors,
     read_prior_profile,
     resolve_prior_config,
 )
+from snia_rise.ztf_lc import SampleConfig
 
 
 def _record(object_id: str = "TEST") -> LightCurveRecord:
@@ -71,6 +74,60 @@ def test_prior_filter_order_mismatch_fails() -> None:
         raise AssertionError("filter order mismatch did not fail")
 
 
+def test_export_population_prior_prefix_and_load(tmp_path) -> None:
+    lib = SNLightCurveLib()
+    lib.config = SampleConfig(source="DR2", volume_complete=True)
+    lib.early_threshold = 0.4
+    lib.rise_model = "power_law"
+    lib.post_sample = xr.Dataset(
+        {
+            "mean_t_rise": (("chain", "draw"), np.array([[20.0, 21.0]])),
+            "sigma_t_rise": (("chain", "draw"), np.array([[2.0, 2.1]])),
+            "mean_alpha_0": (
+                ("chain", "draw", "filt"),
+                np.full((1, 2, 2), 2.0),
+            ),
+            "sigma_alpha_0": (
+                ("chain", "draw", "filt"),
+                np.full((1, 2, 2), 0.5),
+            ),
+            "mean_log_Aprime": (
+                ("chain", "draw", "filt"),
+                np.full((1, 2, 2), 3.0),
+            ),
+            "sigma_log_Aprime": (
+                ("chain", "draw", "filt"),
+                np.full((1, 2, 2), 0.3),
+            ),
+            "Corr": (
+                ("chain", "draw", "mvn_dim_0", "mvn_dim_1"),
+                np.tile(np.eye(5), (1, 2, 1, 1)),
+            ),
+        },
+        coords={"filt": [0, 1]},
+    )
+
+    path = lib.export_population_prior(
+        file_path="mvn.yaml",
+        base_dir=str(tmp_path),
+        description="DR2 normal SNe, 40 percent threshold, full hierarchical MVN population prior.",
+    )
+
+    assert path == tmp_path / "ztf-dr2-normal-frac40-mvn.yaml"
+    profile = read_prior_profile(str(path))
+    assert profile["name"] == path.stem
+    assert profile["filter_order"] == ["ztfg", "ztfr"]
+    assert profile["description"].startswith("DR2 normal SNe")
+    text = path.read_text()
+    assert "filter_order: [" not in text
+    assert "t_rise: {" not in text
+    config = build_population_prior_config(
+        profile, filter_order=["ztfg", "ztfr"]
+    )
+    assert config["config_stem"] == path.stem
+    assert config["population_priors"]["t_rise"]["mean"] == 20.5
+
+
 def test_all_builtin_prior_profiles_load() -> None:
     names = list_builtin_priors()
     assert "ztf-dr2-normal-frac40-mvn" in names
@@ -86,7 +143,7 @@ def test_cli_parser_supports_listing_priors() -> None:
 
 
 def test_custom_prior_config_path_loads() -> None:
-    profile = read_prior_profile("ztf-dr2-normal-frac40-t-rise")
+    profile = read_prior_profile("ztf-dr2-normal-frac30-mvn")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "prior.yaml"
         import yaml
@@ -98,8 +155,11 @@ def test_custom_prior_config_path_loads() -> None:
             filter_order=["ztfg", "ztfr"],
         )
 
-    assert loaded["name"] == "ztf-dr2-normal-frac40-t-rise"
-    assert config["population_priors"]["t_rise"]["mean"] == 18.55
+    assert loaded["name"] == profile["name"]
+    assert (
+        config["population_priors"]["t_rise"]["mean"]
+        == profile["population_priors"]["t_rise"]["mean"]
+    )
 
 
 def test_public_pipeline_api_imports_from_package_root() -> None:

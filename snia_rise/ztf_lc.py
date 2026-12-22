@@ -701,6 +701,27 @@ class SampleConfig:
         return suffix
 
 
+def posterior_file_path(
+    config: SampleConfig,
+    early_threshold: float,
+    rise_model: str = "power_law",
+    sampling_model: str = "hierarchical_mvn",
+    pop_prior_config: str | None = None,
+) -> Path:
+    """Return the canonical path of a saved ZTF posterior sample."""
+
+    post_sample_dir = Path(
+        f"./data/ztf_snia_{config.source.lower()}/results/"
+        f"frac{int(early_threshold * 100)}_{rise_model}"
+    )
+    filename = f"post_sample_{sampling_model}{config.get_filename_suffix()}.nc"
+    if pop_prior_config:
+        filename = filename.replace(
+            sampling_model, f"{sampling_model}_pop_prior_{pop_prior_config}"
+        )
+    return post_sample_dir / filename
+
+
 class ZTFLib(SNLightCurveLib):
     def __init__(
         self,
@@ -740,6 +761,12 @@ class ZTFLib(SNLightCurveLib):
 
         import os
         from pathlib import Path
+
+        # Retain the sample/setup metadata so the library can generate
+        # consistent names when exporting population-prior resources.
+        self.config = config
+        self.early_threshold = early_threshold
+        self.rise_model = rise_model
 
         if ztfid_lib is None or config is None:
             super().__init__(sampling_model=sampling_model)
@@ -783,15 +810,13 @@ class ZTFLib(SNLightCurveLib):
             t0_err_lib.append(ztf_sn.t0_err_obs)
             z_lib.append(ztf_sn.z)
 
-        post_sample_dir = Path(
-            f"./data/ztf_snia_{config.source.lower()}/results/frac{int(early_threshold * 100)}_{rise_model}"
+        post_sample_file = posterior_file_path(
+            config,
+            early_threshold,
+            rise_model=rise_model,
+            sampling_model=sampling_model,
+            pop_prior_config=pop_prior_config,
         )
-        filename = f"post_sample_{sampling_model}{config.get_filename_suffix()}.nc"
-        if pop_prior_config:
-            filename = filename.replace(
-                sampling_model, f"{sampling_model}_pop_prior_{pop_prior_config}"
-            )
-        post_sample_file = post_sample_dir / filename
 
         if os.path.exists(post_sample_file):
             print("Loading existing .nc file...")
@@ -827,6 +852,11 @@ class ZTFLib(SNLightCurveLib):
                 )
                 post_sample = None
         self.post_sample = post_sample
+        if self.post_sample is not None and "obj" in self.post_sample.dims:
+            if self.post_sample.sizes["obj"] == len(self.ztfid_lib):
+                self.post_sample = self.post_sample.assign_coords(
+                    obj_id=("obj", np.asarray(self.ztfid_lib, dtype=str))
+                )
         self.pop_prior = pop_prior_config
         if self.post_sample is not None and "pop_prior" in self.post_sample.attrs:
             val = self.post_sample.attrs["pop_prior"]

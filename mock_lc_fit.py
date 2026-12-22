@@ -4,8 +4,12 @@ from pathlib import Path
 import jax
 import numpyro
 
-from snia_rise._utils import load_population_prior_config, set_best_platform
-from snia_rise.simulate.simulator import RedbackLightCurveLib
+from snia_rise._utils import set_best_platform
+from snia_rise.prior_registry import read_prior_profile, build_population_prior_config
+from snia_rise.simulate.simulator import (
+    RedbackLightCurveLib,
+    mock_posterior_filename,
+)
 
 numpyro.enable_x64()
 
@@ -126,8 +130,9 @@ if __name__ == "__main__":
         type=str,
         default=None,
         help=(
-            "YAML file with population prior configuration for the "
-            "unpooled model (see docs/ for schema)"
+            "Path to a YAML population-prior profile, or the name of an "
+            "installed profile in snia_rise/resources/priors. Relative paths "
+            "are resolved from the current working directory."
         ),
     )
 
@@ -154,6 +159,15 @@ if __name__ == "__main__":
     print(f"Number of {platform.upper()} devices: {jax.device_count()}")
     print("=" * 70 + "\n")
 
+    prior_profile = (
+        read_prior_profile(args.prior_config)
+        if args.prior_config is not None
+        else None
+    )
+    pop_prior_config = (
+        prior_profile.get("name") if prior_profile is not None else None
+    )
+
     for early_threshold in args.early_threshold:
         model = args.model
         true_model = model if args.true_model is None else args.true_model
@@ -168,9 +182,6 @@ if __name__ == "__main__":
             else f"{true_model}_z_{args.z_fixed:.2f}".replace(".", "_")
         )
 
-        pop_prior_config = (
-            Path(args.prior_config).stem if args.prior_config else None
-        )
         lib = RedbackLightCurveLib(
             n_lc=args.num_lc,
             early_threshold=early_threshold,
@@ -199,16 +210,16 @@ if __name__ == "__main__":
         )
         os.makedirs(result_dir, exist_ok=True)
 
-        # Load population prior config if provided
+        # Load the population prior profile selected on the command line.
         prior_config = {
             "rise_model": model,
             "prior_type": args.prior_type.lower(),
         }
-        if args.prior_config is not None:
-            config_path = Path(args.prior_config)
-            if not config_path.is_absolute():
-                config_path = result_dir / "config" / config_path
-            pop_config = load_population_prior_config(str(config_path))
+        if prior_profile is not None:
+            pop_config = build_population_prior_config(
+                prior_profile, rise_model=model
+            )
+            pop_config.pop("sample_beta", None)
             prior_config.update(pop_config)
 
         # Sampling
@@ -229,5 +240,11 @@ if __name__ == "__main__":
         else:
             sampling_model_str = args.sampling_model
         lib.save_post_sample(
-            result_dir / f"post_sample_{sampling_model_str}_{args.num_lc}.nc"
+            result_dir
+            / mock_posterior_filename(
+                sampling_model_str,
+                lib.n_lc,
+                early_coverage=args.early_coverage,
+                baseline_coverage=args.baseline_coverage,
+            )
         )

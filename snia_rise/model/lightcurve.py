@@ -359,6 +359,12 @@ class SNLightCurve(object):
         )
         self.post_sample = self.drop_nuisances(self.inf_data.posterior)
 
+    @staticmethod
+    def drop_nuisances(sample: xr.DataArray | None):
+        """Drop nuisance parameters from a per-object posterior sample."""
+
+        return SNLightCurveLib.drop_nuisances(sample)
+
     def plot_lc(
         self,
         save: bool = False,
@@ -2160,16 +2166,66 @@ class SNLightCurveLib(object):
         """
         ds = xr.Dataset(self.post_sample)
         ds.attrs["pop_prior"] = self.pop_prior if self.pop_prior else ""
+        if "obj" in ds.dims and len(getattr(self, "ztfid_lib", [])) == ds.sizes["obj"]:
+            ds = ds.assign_coords(
+                obj_id=("obj", np.asarray(self.ztfid_lib, dtype=str))
+            )
         ds.to_netcdf(file_path)
         print(f"Saved posterior samples to: {file_path}")
 
+    def _population_prior_prefix(self):
+        """Return the dataset/model prefix used by packaged prior profiles."""
+        config = getattr(self, "config", None)
+        early_threshold = getattr(self, "early_threshold", None)
+        if config is None or early_threshold is None:
+            return ""
+
+        source = str(getattr(config, "source", "")).lower()
+        if not source:
+            return ""
+        source_tag = {
+            "dr2": "dr2",
+            "edr": "edr",
+            "early_late": "early-late",
+        }.get(source, source.replace("_", "-"))
+        sn_type = str(getattr(config, "sn_type", "normal")).lower()
+        sn_type = sn_type.replace("_", "-")
+
+        parts = ["ztf", source_tag]
+        if source == "dr2":
+            parts.append(sn_type)
+        elif sn_type != "normal":
+            parts.append(sn_type)
+        frac = int(round(float(early_threshold) * 100))
+        parts.append(f"frac{frac}")
+        return "-".join(parts) + "-"
+
+    def _population_prior_filter_order(self):
+        """Return filter labels for metadata in exported prior profiles."""
+        ps = self.post_sample
+        mapping = {0: "ztfg", 1: "ztfr", 2: "ztfi"}
+        if ps is not None and "filt" in ps.coords:
+            values = ps.coords["filt"].values
+            if values.dtype.kind in ("U", "S", "O"):
+                return [str(v) for v in values]
+            return [
+                mapping.get(int(v), f"filt_{int(v)}")
+                for v in values
+            ]
+        n_filt = ps.sizes.get("filt", 2) if ps is not None else 2
+        return [mapping.get(i, f"filt_{i}") for i in range(n_filt)]
+
     def export_population_prior(
-        self, file_path: str, include_corr: bool = True, base_dir: str = None
+        self,
+        file_path: str,
+        include_corr: bool = True,
+        base_dir: str = None,
+        description: str | None = None,
     ):
         """
         Export the population-level posterior as a YAML config file,
         suitable for use as a population-informed prior via
-        ``--prior-config``.
+        ``--prior-config`` or as a packaged ``--prior`` resource.
 
         Extracts chain-median values for the mean and sigma of each
         population parameter.  If a full ``Corr`` matrix is present
@@ -2178,22 +2234,21 @@ class SNLightCurveLib(object):
         Parameters
         ----------
         file_path : str
-            Filename for the output YAML file (e.g. ``"my_prior.yaml"``).
+            Filename for the output YAML file (e.g. ``"mvn.yaml"``).  The
+            filename is the profile suffix only; a dataset prefix such as
+            ``"ztf-dr2-normal-frac40-"`` is prepended automatically when the
+            library metadata are available.
         include_corr : bool
             Whether to include the correlation matrix (default ``True``).
         base_dir : str, optional
-            Base directory for ``config/`` subfolder.  When provided the
-            file is saved to ``{base_dir}/config/{file_path}``.  If
-            ``None``, *file_path* is used as-is.
+            Directory in which to write the YAML file.  If ``None``,
+            *file_path* is used as-is apart from the automatic prefix.
+        description : str, optional
+            Human-readable description stored in the profile.
         """
-        import os
+        from pathlib import Path
 
         import yaml
-
-        if base_dir is not None:
-            out_dir = os.path.join(base_dir, "config")
-            os.makedirs(out_dir, exist_ok=True)
-            file_path = os.path.join(out_dir, file_path)
 
         if self.post_sample is None:
             raise ValueError("No posterior samples available to export.")
@@ -2237,12 +2292,32 @@ class SNLightCurveLib(object):
             corr_med = ps["Corr"].median(dim=("draw", "chain")).values
             pop["corr"] = corr_med.tolist()
 
-        config = {"population_priors": pop}
+        source_path = Path(file_path)
+        filename = source_path.name
+        prefix = self._population_prior_prefix()
+        if prefix and not filename.startswith(prefix):
+            filename = f"{prefix}{filename}"
 
-        with open(file_path, "w") as f:
-            yaml.dump(config, f, default_flow_style=None, sort_keys=False)
+        if base_dir is not None:
+            output_path = Path(base_dir) / filename
+        else:
+            output_path = source_path.with_name(filename)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        print(f"Population prior config saved to {file_path}")
+        config = {
+            "schema_version": 1,
+            "name": output_path.stem,
+            "description": description or "Exported population prior profile.",
+            "rise_model": getattr(self, "rise_model", "power_law"),
+            "filter_order": self._population_prior_filter_order(),
+            "population_priors": pop,
+        }
+
+        with open(output_path, "w") as f:
+            yaml.dump(config, f, default_flow_style=False, sort_keys=False)
+
+        print(f"Population prior config saved to {output_path}")
+        return output_path
 
     def drop_bad_chains(
         self,

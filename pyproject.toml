@@ -37,6 +37,9 @@ calibration = [
   "sncosmo>=2.12.1",
   "emcee>=3.1.6",
 ]
+segmented = [
+  "rpy2>=3.6.9",
+]
 
 [[tool.uv.index]]
 name = "jax-releases"
@@ -54,4 +57,4 @@ dev = [
 include = ["snia_rise*"]
 
 [tool.setuptools.package-data]
-snia_rise = ["resources/priors/*.yaml"]
+snia_rise = ["resources/priors/*.yaml", "resources/r/*.R"]

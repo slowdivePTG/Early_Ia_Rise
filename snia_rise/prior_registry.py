@@ -35,12 +35,17 @@ def read_prior_profile(name_or_path: str) -> dict[str, Any]:
         profile.setdefault("name", path.stem)
         return profile
 
-    resource = resources.files(RESOURCE_PACKAGE) / f"{name_or_path}.yaml"
+    resource_name = (
+        name_or_path[:-5] if name_or_path.endswith(".yaml") else name_or_path
+    )
+    resource = resources.files(RESOURCE_PACKAGE) / f"{resource_name}.yaml"
     if not resource.is_file():
         available = ", ".join(list_builtin_priors()) or "none"
         raise ValueError(f"Unknown prior {name_or_path!r}. Available built-ins: {available}")
     with resource.open("r") as f:
-        return yaml.safe_load(f) or {}
+        profile = yaml.safe_load(f) or {}
+    profile.setdefault("name", resource_name)
+    return profile
 
 
 def build_base_prior_config(

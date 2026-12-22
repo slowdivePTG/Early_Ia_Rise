@@ -6,7 +6,12 @@ import numpy as np
 import numpyro
 from astropy.table import Table
 
-from snia_rise._utils import load_population_prior_config, set_best_platform
+from snia_rise._utils import set_best_platform
+from snia_rise.prior_registry import (
+    build_population_prior_config,
+    list_builtin_priors,
+    read_prior_profile,
+)
 from snia_rise.ztf_lc import SampleConfig, ZTFLib
 
 numpyro.enable_x64()
@@ -22,6 +27,21 @@ def resolve_target_accept_prob(sn_type, early_coverage, override=None):
     if sn_type in SMALL_SAMPLE_SN_TYPES:
         return SMALL_SAMPLE_TARGET_ACCEPT_PROB
     return 0.8 if early_coverage else 0.6
+
+
+def resolve_builtin_prior_name(value):
+    """Return a packaged population-prior name, accepting an optional .yaml suffix."""
+
+    name = Path(value).name
+    if name.endswith(".yaml"):
+        name = name[:-5]
+    names = list_builtin_priors()
+    if name not in names:
+        raise ValueError(
+            f"Unknown packaged population prior {value!r}. "
+            f"Available in snia_rise/resources/priors: {', '.join(names) or 'none'}."
+        )
+    return name
 
 
 if __name__ == "__main__":
@@ -170,7 +190,11 @@ if __name__ == "__main__":
         "--prior-config",
         type=str,
         default=None,
-        help="YAML file with population prior configuration for the unpooled model",
+        help=(
+            "Built-in population prior profile name from "
+            "snia_rise/resources/priors (optionally with .yaml), for the "
+            "unpooled model."
+        ),
     )
     parser.add_argument(
         "--include-external-gr",
@@ -328,9 +352,11 @@ if __name__ == "__main__":
                 include_external_gr=args.include_external_gr,
                 external_noise_floor=args.external_noise_floor,
             )
-            pop_prior_config = (
-                Path(args.prior_config).stem if args.prior_config else None
-            )
+            pop_prior_config = None
+            prior_profile = None
+            if args.prior_config is not None:
+                pop_prior_config = resolve_builtin_prior_name(args.prior_config)
+                prior_profile = read_prior_profile(pop_prior_config)
             ztflib = ZTFLib(
                 ztfid_lib=tab_info[ztfid_col][idx_sub],
                 config=config,
@@ -359,11 +385,11 @@ if __name__ == "__main__":
             )
             if args.sa_warmup_steps is not None:
                 prior_config["sa_warmup_steps"] = args.sa_warmup_steps
-            if args.prior_config is not None:
-                config_path = Path(args.prior_config)
-                if not config_path.is_absolute():
-                    config_path = file_dir / "config" / config_path
-                pop_config = load_population_prior_config(str(config_path))
+            if prior_profile is not None:
+                pop_config = build_population_prior_config(
+                    prior_profile, rise_model=args.model
+                )
+                pop_config.pop("sample_beta", None)
                 prior_config.update(pop_config)
 
             ztflib.sampling(

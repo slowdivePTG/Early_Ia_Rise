@@ -33,6 +33,22 @@ def _count_nights(phase, mask, bin_width=0.5):
     return n
 
 
+def mock_posterior_filename(
+    sampling_model_str: str,
+    n_lc: int,
+    *,
+    early_coverage: bool = False,
+    baseline_coverage: bool = False,
+) -> str:
+    """Return the canonical mock posterior filename."""
+    coverage_suffix = ""
+    if early_coverage:
+        coverage_suffix += "_early"
+    if baseline_coverage:
+        coverage_suffix += "_baseline"
+    return f"post_sample_{sampling_model_str}{coverage_suffix}_{n_lc}.nc"
+
+
 class RedbackLightCurveLib(SNLightCurveLib):
     """
     A mock light curve library using Redback to simulate ZTF light curves.
@@ -82,9 +98,6 @@ class RedbackLightCurveLib(SNLightCurveLib):
             sampling_model_str = f"{sampling_model}_{prior_type.lower()}"
         else:
             sampling_model_str = sampling_model
-        post_sample_full_file = (
-            post_sample_dir / f"post_sample_{sampling_model_str}_{n_lc}.nc"
-        )
 
         if n_lc is None:
             n_lc = len(peak_files)
@@ -95,6 +108,14 @@ class RedbackLightCurveLib(SNLightCurveLib):
                     f"{len(peak_files)} simulated light curves, but {n_lc} are required."
                 )
             peak_files = peak_files[:n_lc]
+        self.n_lc = n_lc
+
+        post_sample_full_file = post_sample_dir / mock_posterior_filename(
+            sampling_model_str,
+            self.n_lc,
+            early_coverage=early_coverage,
+            baseline_coverage=baseline_coverage,
+        )
 
         lc_early_lib = []
         lc_peak_lib = []
